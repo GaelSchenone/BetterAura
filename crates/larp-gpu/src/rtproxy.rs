@@ -146,7 +146,7 @@ static TX: OnceLock<Option<SyncSender<Msg>>> = OnceLock::new();
 static CAMERA: Mutex<Option<[[f32; 4]; 4]>> = Mutex::new(None);
 
 /// Counts for the log line ([`report`]).
-static C: [AtomicU64; 23] = [const { AtomicU64::new(0) }; 23];
+static C: [AtomicU64; 26] = [const { AtomicU64::new(0) }; 26];
 const C_BOTTOMS: usize = 0;
 const C_TRIANGLES: usize = 1;
 const C_TRIS_KEPT: usize = 2;
@@ -174,6 +174,11 @@ const C_FOUND: usize = 20;
 const C_LOOKED: usize = 21;
 /// Cells the newest grid leaves out for the sun ([`panes_open`]).
 const C_PANES: usize = 22;
+/// Microseconds in [`Layers::top`]: finding what moved, placing still
+/// instances, placing moving ones (BetterAura CPU profile).
+const C_MOVED_US: usize = 23;
+const C_STILL_US: usize = 24;
+const C_MOVING_US: usize = 25;
 
 fn sender() -> Option<&'static SyncSender<Msg>> {
     TX.get_or_init(|| {
@@ -671,7 +676,9 @@ impl Layers {
     /// cells in it and where the camera would be if the instances' space were still the grid's
     /// (the instances' origin is not always the camera).
     fn top(&mut self, grid: &mut [u64], origin: [i32; 3], instances: &[[u32; 16]], eye: [f32; 3], bottoms: &HashMap<u64, Arc<Bottom>>) -> (u64, [f32; 3]) {
+        let began_moved = Instant::now();
         let moved = self.moved(instances, eye);
+        C[C_MOVED_US].fetch_add(began_moved.elapsed().as_micros() as u64, Relaxed);
         self.last_eye = eye;
         for k in 0..3 {
             self.offset[k] += moved[k];
@@ -720,7 +727,9 @@ impl Layers {
         let pick = |still: bool| -> Vec<usize> { (0..instances.len()).filter(|&i| stands[i].0 == still && stands[i].1.is_none()).collect() };
         let (add, moving) = (pick(true), pick(false));
         let of = |which: &[usize]| -> Vec<&[u32; 16]> { which.iter().map(|&i| &instances[i]).collect() };
+        let began_still = Instant::now();
         let added = fill_at(&mut self.still, origin, offset, &of(&add), bottoms);
+        C[C_STILL_US].fetch_add(began_still.elapsed().as_micros() as u64, Relaxed);
         for (&i, p) in add.iter().zip(&added) {
             if *p != Placed::Missing {
                 let at = place_of(&instances[i]);
@@ -728,7 +737,9 @@ impl Layers {
             }
         }
         grid.copy_from_slice(&self.still);
+        let began_moving = Instant::now();
         let over = fill_at(grid, origin, offset, &of(&moving), bottoms);
+        C[C_MOVING_US].fetch_add(began_moving.elapsed().as_micros() as u64, Relaxed);
         let count = |v: &[Placed], what: Placed| v.iter().filter(|p| **p == what).count() as u64;
         C[C_ADDED].fetch_add(count(&added, Placed::Cells), Relaxed);
         C[C_MOVING].fetch_add(count(&over, Placed::Cells), Relaxed);
@@ -1161,6 +1172,9 @@ pub(crate) fn report() {
         kept_mb = format_args!("{:.1}", now(C_TRIS_KEPT) as f64 * 18.0 / 1048576.0),
         grids = fills,
         ms_a_grid = format_args!("{:.2}", take(C_FILL_US) as f64 / 1e3 / fills.max(1) as f64),
+        still_ms = format_args!("{:.1}", take(C_STILL_US) as f64 / 1e3),
+        moving_ms = format_args!("{:.1}", take(C_MOVING_US) as f64 / 1e3),
+        moved_ms = format_args!("{:.1}", take(C_MOVED_US) as f64 / 1e3),
         cells_filled = now(C_OCCUPIED),
         of_cells = NX * NY * NZ,
         see_through_cells = now(C_PANES),
