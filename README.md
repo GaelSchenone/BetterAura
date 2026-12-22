@@ -1,3 +1,11 @@
+# BetterAura
+
+Port personal **no oficial** basado en AURA v1.1.5 / VODKA 0.8.0, compilado desde fuente y ajustado para **GTX 1660 6 GB + Ryzen 3 4100 (4C/8T) + 16 GB**. Instalacion, cambios y creditos: **[distro/BetterAura/README.md](distro/BetterAura/README.md)**.
+
+> Este repositorio deriva de AURA (`nogueiraaaabb/aura`, rama `aura-1.1.5`, commit `b6a6f64`) y de VODKA. El README que sigue es la documentacion original de VODKA.
+
+---
+
 # VODKA
 
 **[💬 Join VODKA on Fluxer](https://fluxer.gg/KWtkSeP9)** · **[☕ Support on Ko-fi](https://ko-fi.com/skuza)**

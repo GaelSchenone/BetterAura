@@ -42,6 +42,13 @@
 //! ours or the title's own translate them is tried and chosen while the
 //! title runs ([`adapt`]).
 //!
+//! BetterAura: left unset, list calls are written down only with more than
+//! 8 logical processors (the 6C/12T class VODKA benchmarked). On 4C/8T and
+//! smaller the title translates its lists on its own threads, as 1.0.x did,
+//! because the translators starve submission while streaming
+//! (`thin_wait_ms` stalls of seconds). `LARP_DEFER_LISTS=1` / `auto` turns
+//! them on anyway.
+//!
 //! Size translators against the frame CPU pool and yield to streaming bursts.
 
 use super::*;
@@ -65,6 +72,21 @@ fn chunk() -> usize {
 /// more share the last.
 const MOST_THREADS: usize = 32;
 
+/// BetterAura: whether deferred lists run, given `LARP_DEFER_LISTS` (trimmed,
+/// lower case) and the logical processors the process has. An explicit value
+/// wins; left unset, VODKA's default holds only with more than 8 logical
+/// processors (the 6C/12T class it was benchmarked on). On 4C/8T (8 logical
+/// processors or fewer) the title translates its lists inline, as 1.0.x did.
+fn default_defer(asked: Option<&str>, cpus: usize) -> bool {
+    if asked.is_some() {
+        return match asked {
+            Some("0" | "off" | "false" | "no") => false,
+            _ => true,
+        };
+    }
+    cpus == 0 || cpus > 8
+}
+
 /// Whether list calls are only written down (`LARP_DEFER_LISTS=1`, with a
 /// host device).
 pub(crate) fn on() -> bool {
@@ -72,12 +94,20 @@ pub(crate) fn on() -> bool {
     *ON.get_or_init(|| {
         let asked = std::env::var("LARP_DEFER_LISTS").ok().map(|v| v.trim().to_ascii_lowercase());
         let auto = asked.as_deref() == Some("auto");
-        // Default ON in VODKA (benchmarked +6.8% city FPS, 100% GPU util); opt out via `LARP_DEFER_LISTS=0`/`off`.
-        let enabled = match asked.as_deref() {
-            Some("0" | "off" | "false" | "no") => false,
-            _ => true,
-        };
+        let cpus = std::thread::available_parallelism().map_or(0, |n| n.get());
+        // BetterAura: on 4C/8T and smaller, two translators at demand priority still
+        // starve list submission while streaming (thin_wait_ms stalls of seconds), so
+        // left unset deferred lists are off there and inline translation is used.
+        // An explicit LARP_DEFER_LISTS keeps VODKA's meaning (0/off/false/no off;
+        // 1/on/auto/anything else on).
+        let enabled = default_defer(asked.as_deref(), cpus);
         if !enabled {
+            if asked.is_none() {
+                tracing::info!(
+                    cpus,
+                    "deferred lists: off by default on this CPU (8 logical processors or fewer); LARP_DEFER_LISTS=1 or auto turns it on"
+                );
+            }
             return false;
         }
         // Asked for but no host device yet: said, so a tester does not take a run without it
@@ -3441,6 +3471,27 @@ mod scheduler_tests {
         }
         for asked in ["0", "off", "OFF", "false", "FALSE", "no", " NO "] {
             assert!(!default_on_flag(Some(asked)));
+        }
+    }
+
+    #[test]
+    fn deferred_lists_default_follows_cpu_width() {
+        assert!(default_defer(None, 12));
+        assert!(default_defer(None, 16));
+        assert!(!default_defer(None, 8));
+        assert!(!default_defer(None, 4));
+        assert!(
+            default_defer(None, 0),
+            "an unknown CPU count keeps VODKA's default"
+        );
+        for cpus in [4, 8, 12, 16] {
+            assert!(default_defer(Some("1"), cpus));
+            assert!(default_defer(Some("on"), cpus));
+            assert!(default_defer(Some("auto"), cpus));
+            assert!(!default_defer(Some("0"), cpus));
+            assert!(!default_defer(Some("off"), cpus));
+            assert!(!default_defer(Some("false"), cpus));
+            assert!(!default_defer(Some("no"), cpus));
         }
     }
 
