@@ -18804,10 +18804,14 @@ impl Meter {
                 du2 = crate::resource::DEPTH_UNORDERED[2].load(Ordering::Relaxed),
                 du3 = crate::resource::DEPTH_UNORDERED[3].load(Ordering::Relaxed),
             );
+            let (hook_ns, hook_calls) = crate::list::take_hook_profile();
+            let hook_ms = hook_ns as f64 / 1e6 / frames;
+            let hook_calls = hook_calls as f64 / frames;
             tracing::info!(
                 "{fps:.1} fps, {ms:.1} ms/frame ({cpu:.1} ms preparing: copies {copy_ms:.1} ms {copy_mb:.1} MB; {gpu:.1} ms \
                  on the GPU; {back_ms:.1} ms copying back {back_mb:.1} MB), {draws:.0} draws/frame; dropped per frame: \
-                 {dropped:.0} without a host pipeline ({making} being made), {indirect:.0} indirect executions",
+                 {dropped:.0} without a host pipeline ({making} being made), {indirect:.0} indirect executions; hooks \
+                 {hook_ms:.1} ms/frame in {hook_calls:.0} calls",
                 making = crate::pipeline::making(),
             );
             crate::cardzones::report();

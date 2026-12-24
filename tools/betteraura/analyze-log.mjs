@@ -29,6 +29,7 @@ const tsOf = (line) => {
 const seconds = (a, b) => (Date.parse(b.replace(' ', 'T')) - Date.parse(a.replace(' ', 'T'))) / 1000;
 
 const fpsRe = /larp_gpu::host: ([\d.]+) fps, ([\d.]+) ms\/frame \(([\d.]+) ms preparing:.*?; ([\d.]+) ms on the GPU; ([\d.]+) ms copying back.*?\), (\d+) draws\/frame/;
+const hooksRe = /hooks ([\d.]+) ms\/frame in (\d+) calls/;
 const hitchRe = /WARN larp_gpu::host: hitch: frame interval exceeded threshold (.*)$/;
 const reportRe = /larp_gpu::rtproxy: ray tracing proxies \(phase 2a\): (.*)$/;
 const field = (s, k) => {
@@ -51,7 +52,9 @@ for (const file of files) {
     if (ts) { if (!firstTs) firstTs = ts; lastTs = ts; }
     let m;
     if ((m = fpsRe.exec(line))) {
-      frames.push({ ts, fps: num(m[1]), frame: num(m[2]), prep: num(m[3]), gpu: num(m[4]), back: num(m[5]), draws: num(m[6]) });
+      const hm = hooksRe.exec(line);
+      frames.push({ ts, fps: num(m[1]), frame: num(m[2]), prep: num(m[3]), gpu: num(m[4]), back: num(m[5]), draws: num(m[6]),
+        hooks: hm ? num(hm[1]) : undefined, hookCalls: hm ? num(hm[2]) : undefined });
     } else if ((m = hitchRe.exec(line))) {
       const s = m[1];
       const dt = field(s, 'dt_ms');
@@ -98,6 +101,11 @@ for (const file of files) {
     const mean = (arr, k) => arr.reduce((s, x) => s + x[k], 0) / (arr.length || 1);
     console.log(`fps host (todas las muestras): p50=${f1(pct(all, 0.5))} p95=${f1(pct(all, 0.95))} p99=${f1(pct(all, 0.99))} min=${f1(all[0])} mean=${f1(mean(frames, 'fps'))}`);
     console.log(`fps host (juego, draws>=${minDraws}): n=${game.length} p50=${f1(pct(gf, 0.5))} p95=${f1(pct(gf, 0.95))} p99=${f1(pct(gf, 0.99))} mean=${f1(mean(game, 'fps'))} | prep medio=${f1(mean(game, 'prep'))} ms | GPU=${f2(mean(game, 'gpu'))} ms | draws medio=${f1(mean(game, 'draws'))}`);
+    const hk = frames.filter((f) => f.hooks !== undefined);
+    if (hk.length) {
+      const hg = game.filter((f) => f.hooks !== undefined);
+      console.log(`hooks AURA (with_state): todas avg=${f1(mean(hk, 'hooks'))} ms/frame max=${f1(Math.max(...hk.map((f) => f.hooks)))} | juego avg=${hg.length ? f1(mean(hg, 'hooks')) : 'n/a'} ms/frame calls=${hg.length ? f1(mean(hg, 'hookCalls')) : 'n/a'}/frame`);
+    }
     const buckets = [[0, 10], [10, 15], [15, 19], [19, 24], [24, 28], [28, 29.5], [29.5, 30.5], [30.5, 1000]];
     console.log('distribucion fps: ' + buckets.map(([a, b]) => {
       const c = frames.filter((f) => f.fps >= a && f.fps < b).length;

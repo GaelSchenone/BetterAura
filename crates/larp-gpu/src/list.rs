@@ -197,14 +197,42 @@ fn with_back_state(back: &mut Recorded, f: impl FnOnce(&crate::host::HostList, &
 /// Runs `f` with the host list and draw state of a title list, if there
 /// is a host GPU.
 pub(crate) fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State)) {
+    let began = profile_hooks().then(std::time::Instant::now);
     // A title list written down: the list of ours, its stream translated so far.
     let this = thin::for_external(this);
-    if this.is_null() {
-        return;
+    if !this.is_null() {
+        // SAFETY: the sole recorder owns this list. for_external has waited
+        // for any earlier translated chunks to finish.
+        with_back_state(unsafe { recording(this) }, f);
     }
-    // SAFETY: the sole recorder owns this list. for_external has waited
-    // for any earlier translated chunks to finish.
-    with_back_state(unsafe { recording(this) }, f);
+    if let Some(began) = began {
+        HOOK_NS.fetch_add(began.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        HOOK_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// BetterAura CPU profile: time inside recorded list calls (`with_state`), with
+/// `LARP_PROFILE_HOOKS=1`. Off: one `OnceLock` read per call, nothing added.
+static PROFILE_HOOKS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+static HOOK_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static HOOK_CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn profile_hooks() -> bool {
+    *PROFILE_HOOKS.get_or_init(|| {
+        let on = std::env::var("LARP_PROFILE_HOOKS").ok().is_some_and(|v| v.trim() == "1");
+        if on {
+            tracing::info!("perf: profiling time inside recorded list calls (LARP_PROFILE_HOOKS)");
+        }
+        on
+    })
+}
+
+/// Nanoseconds and calls inside [`with_state`] since the last take.
+pub(crate) fn take_hook_profile() -> (u64, u64) {
+    (
+        HOOK_NS.swap(0, std::sync::atomic::Ordering::Relaxed),
+        HOOK_CALLS.swap(0, std::sync::atomic::Ordering::Relaxed),
+    )
 }
 
 /// The submission of `lists` has run: each gives its descriptor tables'

@@ -18,7 +18,7 @@ if (-not (Test-Path $title)) { throw "no game at ${title}: run bin\configure.cmd
 
 # options.ini: frame_rate e stream_budget (os mesmos do larp)
 $ini = Join-Path $here 'options.ini'
-$opt = @{ frame_rate = '30'; stream_budget = '1700'; dyn_lod = '15,19,0.5,0.5'; voxel_grid = 'auto'; card_preset = 'auto'; slab_reuse = 'on'; copy_budget = 'on'; texture_hold = 'on'; unmap_evict = 'off'; async_log = 'on'; light_trace = 'off'; ambient_slow_weight = ''; ambient_edge_falloff = ''; ambient_slew_up_tau = ''; ambient_slew_down_tau = ''; ambient_cap_ev = ''; ambient_sample_mode = ''; ambient_street_back = ''; ambient_street_top = ''; ambient_street_leap = ''; ambient_sky_cap_ev = '' }
+$opt = @{ frame_rate = '30'; stream_budget = '1700'; dyn_lod = '15,19,0.5,0.5'; voxel_grid = 'auto'; card_preset = 'auto'; slab_reuse = 'on'; copy_budget = 'on'; texture_hold = 'on'; unmap_evict = 'off'; async_log = 'on'; light_trace = 'off'; profile_hooks = 'off'; in_world_pipeline_workers = 'auto'; subrender_workers = 'auto'; ambient_slow_weight = ''; ambient_edge_falloff = ''; ambient_slew_up_tau = ''; ambient_slew_down_tau = ''; ambient_cap_ev = ''; ambient_sample_mode = ''; ambient_street_back = ''; ambient_street_top = ''; ambient_street_leap = ''; ambient_sky_cap_ev = '' }
 if (Test-Path $ini) {
     foreach ($line in Get-Content $ini) {
         $t = ($line -replace '[;#].*$', '').Trim()
@@ -113,6 +113,13 @@ $env:LARP_KEPT_MIPS_MB = '64'
 # --- Pipelines: 8 trabalhadores durante o jogo (12 enchia a RAM de 16 GB e o Windows ia pro disco)
 $env:LARP_PIPELINE_WORKERS = '8'
 $env:LARP_COMPILE_RAM_LOW_MB = '1024'
+# --- Tuning experimental (BetterAura Fase 1):
+#     profile_hooks = on mede o tempo dentro das chamadas de lista gravadas (log: hooks X ms/frame)
+#     in_world_pipeline_workers = auto (1 em 8 threads) ou 2/3: compilacao de pipelines durante o jogo
+#     subrender_workers = auto (6 em ate 12 threads), 5 (o titulo sozinho) ou 7/8
+if ($opt['profile_hooks'] -eq 'on') { $env:LARP_PROFILE_HOOKS = '1' }
+if ($opt['in_world_pipeline_workers'] -ne 'auto') { $env:LARP_IN_WORLD_PIPELINE_WORKERS = $opt['in_world_pipeline_workers'] }
+if ($opt['subrender_workers'] -ne 'auto') { $env:LARP_SUBRENDER_WORKERS = $opt['subrender_workers'] }
 # --- Cache de leitura do jogo limitado a 20 GB no disco (antes podia crescer ate 256 GB)
 $env:LARP_DSTORAGE_CACHE_GB = '20'
 
