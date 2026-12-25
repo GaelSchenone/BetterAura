@@ -76,6 +76,48 @@
 
 **Lectura lab2:** el FPS no se va en `prep` sino en los hooks/bind (319 ms/frame repartidos) y en segundo lugar en `rtproxy`. Aun con overhead cero de AURA, el título solo deja ~18–20 fps: el objetivo es acercarnos al techo real, no prometer 30 mágicos.
 
+### Medición lab4 (43,8 min, 50 muestras de juego) y subfases de `bind`
+
+| Métrica | lab2 | lab3 | lab4 |
+|---|---|---|---|
+| FPS p50 / p95 / p99 | 16,0 / 22,5 / 23,8 | 15,3 / 23,2 / 25,2 | **18,3 / 20,3 / 20,3** |
+| `hooks` juego (ms/frame · llamadas) | 319,1 · 141.916 | 301,9 · 143.723 | 299,0 · 143.066 |
+| Hitches total / ≥500 ms | 236 / 6 | 119 / 3 | **16 / 3** |
+| `pso` suma / máx | 10,3 s / 3,0 s | 5,1 s / 1,5 s | **2,3 s / 0,9 s** |
+| `rtproxy` (% de 1 núcleo) | 22,3 % | 15,6 % | **10,3 %** |
+
+> El p50 de lab4 (18,3) no es atribuible a las optimizaciones de lab4: el memo de listas de tablas **no acertó nunca** (0 hits) y el arreglo de `rtproxy` es chico; la diferencia con lab3 viene de la sesión/zona y de muchos menos hitches. Los `hooks` medios por frame quedaron casi iguales (299 vs 302 ms/frame).
+
+**Fases de `bind` en lab4 (32.521 binds/frame; 49.386 etapas/frame):**
+
+| Fase | ms/frame | µs por bind/etapa |
+|---|---|---|
+| `head_native` (heaps, root signature, PSO: llamadas nativas) | 106,5 | 3,27 µs/bind |
+| `head_cache` (chequeos, caches, epochs) | 10,4 | 0,32 µs/bind |
+| `bind_stages` (bucle por etapa) | **518,7** | 15,95 µs/bind |
+| `bind_tail` | 2,7 | — |
+| `probe` (solo draws directos, incluye prepare) | 35,4 | — |
+| `prep` / `input_buffers` / `targets_used` | 4,6 / 2,4 / 2,9 | ~0,25 µs/prepare |
+
+**Dentro de `bind_stages` (49.386 etapas):**
+
+| Subfase | ms/frame | µs/etapa |
+|---|---|---|
+| `stage_pre` (chequeos, memoria) | 6,8 | 0,14 |
+| `stage_tables` (listas de tablas) | **223,0** | 4,52 |
+| `stage_promoted` (SRV/tablas/UAV/CBV promovidos + samplers) | **174,6** | 3,54 |
+| `stage_userdata` (constantes raíz) | 21,7 | 0,44 |
+| `stage_rootviews` (CBV/SRV raíz + promovidos CBV) | 78,4 | 1,59 |
+| `stage_rootuavs` | 7,1 | 0,14 |
+
+**Contadores de camino (media por frame de juego):**
+- **44.351 fills** de tablas por frame, todos ligados a un bind; **18.399 rebinds** sin fill.
+- 64.298 visitas a tablas: **20.775 paradas** (se reutiliza la lista) y **43.523 reconstruidas** (~68 %).
+- Caché de tablas transitorias idénticas: **771 aciertos / 32.174 fallos (2,3 %)** → casi nunca sirve y paga hash+copia en cada reconstrucción.
+- Caché de etapa promovida: **3.526 aciertos / 35.837 fallos (9,0 %)** → se revisa en lab5 (`promoted_lookup` vs resolución).
+- `table_list_memo` de lab4: 2.398 almacenamientos, **0 aciertos** → se elimina en lab5.
+- Reporte `tablefill` (último tramo de juego): 42.133 fills; 28.917 listas transitorias + 378 persistentes construidas (324.219 entradas, 101.678 vistas por bytes); 10.838 binds parados hicieron legibles 85.423 entradas; 18.654 listas “carry” con 83.911 entradas acarreadas y **0 listas sin cambios de palabra**; argumentos raíz enviados vs ya iguales: tablas 143.466/81.452, vistas 115.790/75.917, constantes 48.174/542.
+
 ### Protocolo de prueba (laboratorios)
 1. Cada build nuevo va a su propia carpeta `BetterAura-labN\BetterAura`, copiando saves y `game-dir.txt` del laboratorio anterior, sin `cache-betteraura\pipelines` (el manifiesto liga el hash del exe; copiarlo dispara ~83k pipelines a compilar) y conservando `dstorage`/`shaders`.
 2. Primera entrada en frío: dejar que compile los pipelines que el mundo pide; después jugar normal 10–15 min por la misma zona/ruta.
@@ -87,14 +129,13 @@
 
 ### Fase 1A — Hot path de traducción/submission (en curso: lab4)
 **Datos (lab3):** el costo está en `bind_stages` (~16 µs/bind × 34,4 mil binds/frame); ~20 mil binds/frame son `ExecuteIndirect`, fuera de `with_state`. Los setters de estado son baratos (µs/call 0,1–0,2).
-- **lab3 (medida):** desglose por tipo de hook y fases del draw/bind; fast path `set_targets` (acertó 43/frame: chico).
-- **lab4 (en construcción):**
-  - subfases dentro de `bind`: `head_native` / `head_cache`, y por etapa `stage_pre`, `stage_tables`, `stage_promoted`, `stage_userdata`, `stage_rootviews`, `stage_rootuavs`;
-  - contadores de camino: fills, binds con fill nuevo vs rebind, etapas, tablas visitadas/paradas/reconstruidas, aciertos/fallos de caché de tablas transitorias y de etapa promovida; reporte `tablefill` en el log;
-  - **optimización real:** memo del resultado `stage_lists` cuando todas las tablas de la etapa están paradas en su lugar (mismos roots/described/writes/epochs/counts → mismo view y offsets, sin recorrer tablas);
-  - `rtproxy`: con 1 hilo (`threads()<=1`) `fill_at` llena directo en la rejilla, sin crear hilo extra ni rejilla privada de 256 KB.
-- **Siguiente (lab5):** atacar la subfase líder de lab4 (tablas, promovidos, root views o user data): recortar el trabajo por bind de los `ExecuteIndirect` y dispatches; fast paths con contadores; A/B.
-- **Aceptación:** bajar de forma clara los ms/frame de `bind_stages` y el FPS p50 en juego real; sin cambios visuales; el A/B final se valida con `profile_hooks=off`.
+- **lab3 (medida):** desglose por tipo de hook y fases del draw/bind; fast path `set_targets` (acertó 26–43/frame: chico).
+- **lab4 (medida):** subfases de `bind` y contadores de camino (ver tabla arriba). El memo de `stage_lists` no acertó nunca; `rtproxy` con 1 hilo llena directo.
+- **lab5 (en construcción):**
+  - **optimización real:** caché de tablas transitorias idénticas **off por defecto** (`LARP_TRANSIENT_TABLE_CACHE=1/on` la reactiva, `=probe` la cuenta): medía 2,3 % de aciertos y pagaba hash + copia compacta en 32.174 fallos/frame; se elimina el memo muerto de lab4 y el gasto asociado;
+  - instrumentación más fina: `table_stand` y `table_records` (snapshot de records) dentro de `stage_tables`; `promoted_lookup` / `promoted_srv` / `promoted_views` / `promoted_samplers`; `root_cbv` / `root_srv` / `promoted_cbv`; `hookprof::on` inline.
+- **Siguiente (lab6):** atacar la parte que quede líder en lab5: `table_stand` (rebuild/carry de tablas recién llenadas) o la resolución promovida (`promoted_srv`/`promoted_views`); recortar trabajo por bind de los `ExecuteIndirect` y dispatches; fast paths con contadores; A/B.
+- **Aceptación:** bajar de forma clara `bind_stages` y el FPS p50 en juego real; sin cambios visuales; el A/B final de FPS se valida con `profile_hooks=off`.
 
 ### Fase 1B — Pipelines e hitches (`pso_wait`)
 - Precalentar pipelines en menú/carga antes de entrar al mundo.

@@ -89,13 +89,27 @@ pub(crate) enum Phase {
     StagePre,
     /// `table_lists` / `sampler_tables` of one stage.
     StageTables,
-    /// Promoted stage cache lookup, promoted SRVs/tables/bundles/UAVs/CBVs
-    /// and sampler tables of one stage.
-    StagePromoted,
+    /// The `stand()` call on one table (rebuild/carry/owed work), nested in
+    /// `StageTables`.
+    TableStand,
+    /// The record snapshot read of one table's `stand()` (nested in `TableStand`).
+    TableRecords,
+    /// Promoted stage cache eligibility, lookup and pending setup.
+    PromotedLookup,
+    /// Promoted root SRVs of one stage.
+    PromotedSrv,
+    /// Promoted table SRVs/bundles/UAVs of one stage.
+    PromotedViews,
+    /// Promoted sampler tables of one stage.
+    PromotedSamplers,
     /// Root constants/user data of one stage.
     StageUserData,
-    /// Root CBV/SRV views of one stage.
-    StageRootViews,
+    /// Root CBVs of one stage.
+    RootCbv,
+    /// Root SRVs of one stage.
+    RootSrv,
+    /// Promoted CBVs (and pending cache finish) of one stage.
+    PromotedCbv,
     /// Root UAV views of one stage.
     StageRootUavs,
 }
@@ -111,9 +125,16 @@ pub(crate) const PHASE_NAMES: [&str; PHASE_COUNT] = [
     "targets_used",
     "stage_pre",
     "stage_tables",
-    "stage_promoted",
+    "table_stand",
+    "table_records",
+    "promoted_lookup",
+    "promoted_srv",
+    "promoted_views",
+    "promoted_samplers",
     "stage_userdata",
-    "stage_rootviews",
+    "root_cbv",
+    "root_srv",
+    "promoted_cbv",
     "stage_rootuavs",
 ];
 
@@ -145,11 +166,8 @@ pub(crate) enum Fast {
     /// Promoted stage cache hits and misses.
     PromotedHits,
     PromotedMisses,
-    /// Table-list result memo hits/stores.
-    TableListMemoHits,
-    TableListMemoStores,
 }
-pub(crate) const FAST_COUNT: usize = Fast::TableListMemoStores as usize + 1;
+pub(crate) const FAST_COUNT: usize = Fast::PromotedMisses as usize + 1;
 pub(crate) const FAST_NAMES: [&str; FAST_COUNT] = [
     "targets_same",
     "table_fills",
@@ -164,8 +182,6 @@ pub(crate) const FAST_NAMES: [&str; FAST_COUNT] = [
     "transient_misses",
     "promoted_hits",
     "promoted_misses",
-    "table_list_memo_hits",
-    "table_list_memo_stores",
 ];
 
 #[repr(align(64))]
@@ -199,6 +215,7 @@ static FAST: [FastCount; FAST_COUNT] = [const { FastCount(AtomicU64::new(0)) }; 
 
 /// Whether list calls, bind phases and path counters are timed
 /// (`LARP_PROFILE_HOOKS=1`).
+#[inline]
 pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
