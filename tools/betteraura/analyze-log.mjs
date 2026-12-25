@@ -30,6 +30,17 @@ const seconds = (a, b) => (Date.parse(b.replace(' ', 'T')) - Date.parse(a.replac
 
 const fpsRe = /larp_gpu::host: ([\d.]+) fps, ([\d.]+) ms\/frame \(([\d.]+) ms preparing:.*?; ([\d.]+) ms on the GPU; ([\d.]+) ms copying back.*?\), (\d+) draws\/frame/;
 const hooksRe = /hooks ([\d.]+) ms\/frame in (\d+) calls/;
+const breakdownRe = /hooks breakdown: (.*)$/;
+const phasesRe = /hooks phases: (.*)$/;
+const fastRe = /hooks fast: (.*)$/;
+const parsePairs = (s, unit) => {
+  const out = {};
+  for (const part of s.split(';')) {
+    const m = new RegExp(`^\\s*([a-z_]+) ([\\d.]+)${unit}/([\\d.]+)${unit === 'ms' ? '' : 'f'}`).exec(part);
+    if (m) out[m[1]] = { ms: Number(m[2]), calls: Number(m[3]) };
+  }
+  return out;
+};
 const hitchRe = /WARN larp_gpu::host: hitch: frame interval exceeded threshold (.*)$/;
 const reportRe = /larp_gpu::rtproxy: ray tracing proxies \(phase 2a\): (.*)$/;
 const field = (s, k) => {
@@ -46,6 +57,7 @@ for (const file of files) {
   let cardMax = 0, target = 0, budget = 0, poolMax = 0;
   let deferredLine = null, deferredCpuOff = false;
   let firstTs = null, lastTs = null;
+  let lastFrame = null;
 
   for (const line of lines) {
     const ts = tsOf(line);
@@ -53,8 +65,21 @@ for (const file of files) {
     let m;
     if ((m = fpsRe.exec(line))) {
       const hm = hooksRe.exec(line);
-      frames.push({ ts, fps: num(m[1]), frame: num(m[2]), prep: num(m[3]), gpu: num(m[4]), back: num(m[5]), draws: num(m[6]),
-        hooks: hm ? num(hm[1]) : undefined, hookCalls: hm ? num(hm[2]) : undefined });
+      lastFrame = { ts, fps: num(m[1]), frame: num(m[2]), prep: num(m[3]), gpu: num(m[4]), back: num(m[5]), draws: num(m[6]),
+        hooks: hm ? num(hm[1]) : undefined, hookCalls: hm ? num(hm[2]) : undefined };
+      frames.push(lastFrame);
+    } else if ((m = breakdownRe.exec(line))) {
+      if (lastFrame) lastFrame.breakdown = parsePairs(m[1], 'ms');
+    } else if ((m = phasesRe.exec(line))) {
+      if (lastFrame) lastFrame.phases = parsePairs(m[1], 'ms');
+    } else if ((m = fastRe.exec(line))) {
+      if (lastFrame) {
+        lastFrame.fast = {};
+        for (const part of m[1].split(';')) {
+          const fm = /^\s*([a-z_]+) ([\d.]+)\/f/.exec(part);
+          if (fm) lastFrame.fast[fm[1]] = Number(fm[2]);
+        }
+      }
     } else if ((m = hitchRe.exec(line))) {
       const s = m[1];
       const dt = field(s, 'dt_ms');
@@ -105,6 +130,33 @@ for (const file of files) {
     if (hk.length) {
       const hg = game.filter((f) => f.hooks !== undefined);
       console.log(`hooks AURA (with_state): todas avg=${f1(mean(hk, 'hooks'))} ms/frame max=${f1(Math.max(...hk.map((f) => f.hooks)))} | juego avg=${hg.length ? f1(mean(hg, 'hooks')) : 'n/a'} ms/frame calls=${hg.length ? f1(mean(hg, 'hookCalls')) : 'n/a'}/frame`);
+    }
+    const bk = game.filter((f) => f.breakdown);
+    if (bk.length) {
+      const kinds = new Set(bk.flatMap((f) => Object.keys(f.breakdown)));
+      const rows = [...kinds].map((k) => {
+        const ms = bk.reduce((s, f) => s + (f.breakdown[k]?.ms || 0), 0) / bk.length;
+        const calls = bk.reduce((s, f) => s + (f.breakdown[k]?.calls || 0), 0) / bk.length;
+        return { k, ms, calls, us: calls ? ms * 1000 / calls : NaN };
+      }).sort((a, b) => b.ms - a.ms);
+      console.log(`hooks por tipo (juego, n=${bk.length}, media por frame; us/llamada):`);
+      for (const r of rows) console.log(`  ${r.k.padEnd(13)} ${f1(r.ms).padStart(6)} ms/frame  ${f1(r.calls).padStart(8)} calls  ${f2(r.us).padStart(6)} us/call`);
+    }
+    const ph = game.filter((f) => f.phases);
+    if (ph.length) {
+      const kinds = new Set(ph.flatMap((f) => Object.keys(f.phases)));
+      const rows = [...kinds].map((k) => {
+        const ms = ph.reduce((s, f) => s + (f.phases[k]?.ms || 0), 0) / ph.length;
+        const calls = ph.reduce((s, f) => s + (f.phases[k]?.calls || 0), 0) / ph.length;
+        return { k, ms, calls };
+      });
+      console.log(`fases draw/bind (juego, n=${ph.length}): ` + rows.map((r) => `${r.k} ${f1(r.ms)}ms/${f1(r.calls)}`).join(' | '));
+    }
+    const fk = game.filter((f) => f.fast);
+    if (fk.length) {
+      const names = new Set(fk.flatMap((f) => Object.keys(f.fast)));
+      const totals = [...names].map((k) => `${k} ${f1(fk.reduce((s, f) => s + (f.fast[k] || 0), 0) / fk.length)}/frame`);
+      console.log(`fast paths (juego, n=${fk.length}): ` + totals.join(' | '));
     }
     const buckets = [[0, 10], [10, 15], [15, 19], [19, 24], [24, 28], [28, 29.5], [29.5, 30.5], [30.5, 1000]];
     console.log('distribucion fps: ' + buckets.map(([a, b]) => {

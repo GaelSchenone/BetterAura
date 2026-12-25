@@ -25,6 +25,7 @@ use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
 use windows::core::Interface;
 
 use crate::host::HostList;
+use crate::hookprof::{self, Fast, Phase};
 use crate::object::This;
 use crate::pipeline::host::{HostPipeline, RectMode};
 use crate::shadow::UploadUnavailable;
@@ -6495,6 +6496,21 @@ impl State {
         if crate::host::host().is_none() {
             return;
         }
+        // BetterAura: the same handles and depth as the ones already set, with all
+        // their views resolved, leave nothing to look up or hand to the list again
+        // (some engines re-set the targets of a pass before every draw).
+        if self.targets_set
+            && self.depth_handle == depth
+            && self.target_handles.len() == handles.len()
+            && self.targets.len() == self.target_views.len()
+            && (depth == 0 || self.depth_view.is_some())
+            && self.target_handles.iter().eq(handles.iter())
+        {
+            if hookprof::on() {
+                hookprof::add_fast(Fast::TargetsSame);
+            }
+            return;
+        }
         let next_depth = crate::descriptor::dsv_record(depth);
         let same = self.targets_set
             && next_depth == self.depth_view
@@ -6953,6 +6969,7 @@ impl State {
         indexed: bool,
         #[cfg(feature = "diagnostics")] path: PrepPath,
     ) -> bool {
+        let mut prof = hookprof::on().then(std::time::Instant::now);
         if p.rects != crate::pipeline::host::RectMode::None && self.topology != RECTANGLES {
             // Its geometry stage or zero-GS expansion assumes rectangle lists.
             once!("rectangle pipeline: drawn with another topology");
@@ -6960,17 +6977,21 @@ impl State {
         // A mirror's view without the title's rays (`lighting`, `crate::mirror`).
         self.mirror_part(list, p);
         let p = self.quad_pipeline(p);
+        hookprof::mark(Phase::Prep, &mut prof);
         if !self.bind(list, p, false) {
             #[cfg(feature = "diagnostics")]
             my_counter_shard().failed(path, PrepFailure::Bind);
             return false;
         }
+        hookprof::restart(&mut prof);
         if !self.input_buffers(list, p.slots, indexed) {
             #[cfg(feature = "diagnostics")]
             my_counter_shard().failed(path, PrepFailure::Geometry);
             return false;
         }
+        hookprof::mark(Phase::InputBuffers, &mut prof);
         self.targets_used(list);
+        hookprof::mark(Phase::TargetsUsed, &mut prof);
         #[cfg(feature = "diagnostics")]
         {
             use std::hash::{Hash, Hasher};
@@ -7148,6 +7169,7 @@ impl State {
     /// could not be given a view.
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
         let _zone = larp_tracy::zone_fine!("draw: bind (pipeline, roots, tables)");
+        let mut prof = hookprof::on().then(std::time::Instant::now);
         // The pass that gave a depth plane what shaders wrote to its twin
         // (`HostList::twin_out`) left the list with state of its own.
         if list.pass_state_left() {
@@ -7326,6 +7348,7 @@ impl State {
         } else {
             None
         };
+        hookprof::mark(Phase::BindHead, &mut prof);
         #[cfg(feature = "diagnostics")]
         let promoted_cache_on = self.flags.promoted_stage_cache && !crate::shows::stale_any();
         #[cfg(not(feature = "diagnostics"))]
@@ -8013,6 +8036,7 @@ impl State {
                 crate::nullviews::root_made(stage.shader.stage, &stage.shader.hash);
             }
         }
+        hookprof::mark(Phase::BindStages, &mut prof);
         self.sent.sync_epochs(compute, epochs(), p.static_data_params, p.rtas_params);
         self.sent.finish(list, compute);
         // Every stage binds snapshots from before this draw's writes. Only
@@ -8025,6 +8049,7 @@ impl State {
         if CAST_USE.with_borrow(|c| c.both) {
             crate::formatviews::both_ways(&p.name);
         }
+        hookprof::mark(Phase::BindTail, &mut prof);
         true
     }
 
@@ -13102,12 +13127,15 @@ impl State {
         first: u32,
         first_instance: u32,
     ) {
+        let mut probe = hookprof::on().then(std::time::Instant::now);
         if self.masked_out() {
+            hookprof::mark(Phase::Probe, &mut probe);
             return;
         }
         #[cfg(feature = "diagnostics")]
         self.trace("draw", vertices, first);
         let prepared = self.prepare_for(list, false);
+        hookprof::mark(Phase::Probe, &mut probe);
         let ready = prepared.is_some();
         // Zero-GS rectangle pipelines expand counts `3 -> 6` directly into a
         // triangle list without VB expansion; GS rectangle pipelines draw the
@@ -13294,7 +13322,9 @@ impl State {
         base: i32,
         first_instance: u32,
     ) {
+        let mut probe = hookprof::on().then(std::time::Instant::now);
         if self.masked_out() {
+            hookprof::mark(Phase::Probe, &mut probe);
             return;
         }
         #[cfg(feature = "diagnostics")]
@@ -13325,6 +13355,7 @@ impl State {
                 )
                 .then_some(expand_rects),
         };
+        hookprof::mark(Phase::Probe, &mut probe);
         if let Some(expand_rects) = prepared {
             #[cfg(feature = "diagnostics")]
             list.note_op(|| self.op_text(format!("indexed {indices}x{instances}"), false));

@@ -11,103 +11,96 @@
 | Motor | `engine\betteraura.exe`, Rust 1.98.1 + MSVC + DXC, `-C target-cpu=x86-64-v3`, fat LTO |
 | Parche ya incluido | `crates/larp-gpu/src/list/thin.rs`: listas diferidas off por defecto con ≤8 hilos lógicos (`LARP_DEFER_LISTS=1/auto` las fuerza); test OK |
 | Perfil de lanzamiento | FSR Performance + FG 2x FSR, motion blur/DoF off, draw/crowd/traffic 50 %, textura 2 niveles abajo, tope 30, `stream_budget 1700`, luz `room_floor=v12`, `LARP_AMBIENT=1.0`, `LARP_AMBIENT_SKY=1.4` |
-| Copia de prueba | `C:\Users\Samanta\Documents\BetterAura-windows\BetterAura` (con saves actuales y `game-dir.txt`) |
-| Rama de trabajo | `perf/cpu-memory`, commit `1f93ce6`: instrumentación por fases de la rejilla de vóxeles (`still_ms`, `moving_ms`, `moved_ms`) |
-| Herramientas en la PC | Rust 1.98.1, VS Build Tools 2022, Windows SDK/DXC 10.0.26100, Git, gh |
-| Tiempos de build | release completa ~18 min en frío; relink de `larp` ~5 min; test release de `larp-gpu` ~10 min |
+| Rama de trabajo | `perf/cpu-memory`: instrumentación de hooks por tipo/fase y `rtproxy` (`still_ms`, `moving_ms`, `moved_ms`) |
+| Herramientas en la PC | Rust 1.98.1, VS Build Tools 2022, Windows SDK/DXC 10.0.26100, Git, gh, Node |
+| Analizador | `tools/betteraura/analyze-log.mjs` (fps, hitches, hooks por tipo y fase, `rtproxy`, streaming) |
+| Copia estable | `C:\Users\Samanta\Documents\BetterAura-windows\BetterAura` (v1.0.0; no se sobrescribe) |
+| Laboratorios | `BetterAura-lab2` (medición base), `BetterAura-lab3` (hooks + fast path); builds aparte, nunca sobre la copia estable |
 
 ### Hardware y límites medidos
 - **CPU:** Ryzen 3 4100 (4 núcleos / 8 hilos, Zen 2, AVX2). Es el cuello principal.
-- **GPU:** GTX 1660 6 GB (DXR 1.0, sin inline ray queries). En los logs de juego: **~1,9 ms de GPU por frame y 12–15 % de uso** → hay margen GPU de sobra para fidelidad.
-- **RAM:** 16 GB dual channel 3200 + pagefile de ~24 GB (commit ~40 GB). El commit/uso de RAM aprieta en arranque y streaming.
-- **Log 1.1.5 (7 min de juego, 14–17 fps):** frames de 60–97 ms; `prep_ms` ~8 ms de media; `thin_wait_ms` hasta 6,1 s (ya atacado); `pso_wait_ms` 5–9 s en los primeros minutos (compilación de pipelines); `rtproxy` (`ms_a_grid`) 45–574 ms por rejilla, 3–9 rejillas cada ~5 s (+ 46–247 bottoms a 1,2–1,5 ms) ≈ **25–40 % de un núcleo** en calles llenas; 4–7 k draws/frame.
-- **Código clave:** `rtproxy.rs` (rejilla voxel 128×128×64 en CPU, 1 hilo en ≤12T), `ambient.rs` (estimador de luz 64×36 celdas / 160×90 puntos, sin oclusión salvo pliegues), `subrender.rs` (6 hilos de grabación vs 5 del título en ≤12T, LPT), `pipeline::make` (compilación en mundo, cap 1), `pager.rs`/`cardmem.rs`/`texevents.rs`/`mips.rs` (streaming y VRAM), `descriptor/*`, `barriers.rs`, `heapfeed.rs`.
+- **GPU:** GTX 1660 6 GB (DXR 1.0). En juego real: **~0,03 ms de GPU por frame** (el juego va limitado por CPU) → hay margen GPU de sobra para fidelidad y para sacar trabajo de CPU.
+- **RAM:** 16 GB dual channel + pagefile; el commit/uso de RAM aprieta en arranque y streaming.
 
-### Medición de referencia
-| Métrica | 1.1.2 (off thin) | 1.1.5 stock | Meta BetterAura (perfil Fidelidad) |
-|---|---|---|---|
-| fps host en juego (p50) | 14–17 | 14–17 | **≥ 30** |
-| p95 frame time | ~60–90 ms | ~60–97 ms | **≤ 36 ms** |
-| p99 frame time | — | — | **≤ 40 ms** |
-| hitches > 100 ms | frecuentes | hasta 6–9 s (thin/pso) | **0 en régimen** |
-| uso GPU | ~13 % | ~12–15 % | < 50 % (≤ 16 ms/frame) |
-| fidelidad | FSR Perf, densidad 50 % | setting stock | **texturas nativas/1 nivel, densidad y distancia 100 %, luz mejorada** |
+### Medición base: lab2 (83,7 min, 418 muestras de juego con draws ≥ 1500)
 
-## 2. Cómo medimos (protocolo fijo)
+| Métrica | lab2 (juego) |
+|---|---|
+| FPS host | **p50 16,0** · p95 22,5 · p99 23,8 · media 16,6 |
+| `prep` (submission host) | 8,0 ms/frame |
+| GPU | 0,03 ms/frame |
+| `draws` | 4372 /frame |
+| `hooks` (`with_state`) | **319,1 ms/frame sumados entre hilos** · **141.916 llamadas/frame** · **2,25 µs/llamada** |
+| `thin_wait` | 0 (listas diferidas off) |
+| Streaming | 0 eventos de presión · `card_mb` máx. 4843 / 5035 |
+| Hitches | 236 (2,8/min) · ≥500 ms: 6 (9,4 s) · `pso` suma 10,3 s, máx. 3,0 s |
+| `rtproxy` | 547 s de CPU en 2454 s = **22,3 % de un núcleo** · `still_ms` 454,5 s (18,5 %) · `moving_ms` 75,5 s (3,1 %) · `moved_ms` 1,0 s |
 
-1. **Carpeta de laboratorio** `BetterAura-lab` (separada de la copia estable), save fijo copiado y `game-dir.txt`; caché caliente tras una primera partida de calentamiento.
-2. **Rutas de prueba (8–10 min cada una, mismo save/hora):**
-   - A: conducción rápida por centro urbano (streaming + densidad).
-   - B: calle en sombra + interior/tienda (luz indirecta, sombras).
-   - C: tráfico/peatones densos (CPU de simulación y draws).
-3. **Cada corrida** guarda `logs/play.log` y, si hay cambios de luz, capturas en los mismos encuadres.
-4. **Analizador** (`tools/betteraura/analyze-log.mjs`, se crea en Fase 0) sobre `play.log`: fps p50/p95/p99, frame time, `prep_ms`, `thin_wait`, `pso_wait`, hitches ≥50/100/250/500 ms por minuto, fases de `rtproxy` (`still_ms`, `moving_ms`, `moved_ms`, `ms_a_grid`), presión de streaming y memoria de placa, tiempos GPU.
-5. **A/B:** un solo cambio por commit, con flag de entorno para volver atrás; alternar builds en la misma sesión; mínimo 2–3 corridas por variante para cambios de scheduling/memoria.
-6. **Perfiles de configuración:** `P` (rendimiento, el perfil actual de v1.0.0) y `F` (fidelidad objetivo: `stream_budget = 3976`, `texture_detail = full`, `draw_scale / crowd_density / traffic_density = 100 %`, FSR Balanced/Quality + FG 2x, motion blur off). El objetivo se mide en `F`; `P` queda como fallback.
+**Lectura:** el FPS no se va en `prep` (8 ms) sino en los **hooks de traducción de listas** (319 ms/frame repartidos entre los hilos de grabación) y, en segundo lugar, en `rtproxy` (0,22 núcleo, 83 % relleno estático `still_ms`). Aun con overhead cero de AURA, el título solo deja ~18–20 fps: el objetivo es acercarnos al techo real, no prometer 30 mágicos. Sin embargo, recortar el costo por llamada es la palanca principal que queda.
 
-## 3. Fases
+### Protocolo de prueba (laboratorios)
+1. Cada build nuevo va a su propia carpeta `BetterAura-labN\BetterAura`, copiando saves y `game-dir.txt` del laboratorio anterior, sin `cache-betteraura\pipelines` (el manifiesto liga el hash del exe; copiarlo dispara ~83k pipelines a compilar) y conservando `dstorage`/`shaders`.
+2. Primera entrada en frío: dejar que compile los pipelines que el mundo pide; después jugar normal 10–15 min por la misma zona/ruta.
+3. Analizar `logs\play.log` (o `logs\old\play-completo-*.log`) con `node tools\betteraura\analyze-log.mjs`.
+4. Un cambio por build, con mediana A/B contra la build anterior; las métricas de `hooks` incluyen el costo del cronómetro cuando `profile_hooks=on`, así que el A/B final de FPS se hace con `profile_hooks=off`.
+5. No tocar `BetterAura-windows` ni los saves del usuario durante el test; nunca correr el juego mientras se compila o analiza.
 
-### Fase 0 — Laboratorio de medición y línea base (1–2 días)
-- Compilar `BetterAura-lab` desde `perf/cpu-memory` con los contadores nuevos de `rtproxy` (`still_ms`, `moving_ms`, `moved_ms`).
-- Escribir `tools/betteraura/analyze-log.mjs` y documentar el protocolo de rutas.
-- Crear los perfiles `F` y `P` como archivos de configuración separados (sin tocar la copia estable).
-- Correr línea base: AURA 1.1.5 stock (ya hay logs), BetterAura v1.0.0 perfil `P` y perfil `F`.
-- Informe `docs/betteraura/baseline.md` con tabla comparativa y ranking de los 3 mayores consumidores de CPU.
+## 2. Fases
 
-**Salida:** línea base reproducible en `F` y `P`, cuantificación de `rtproxy` por fase, y decisión de por dónde empezar Fase 1 con números, no intuición.
+### Fase 1A — Hot path de traducción/submission (en curso: lab3)
+**Datos:** 141.916 llamadas/frame a `with_state` cuestan 319 ms/frame (2,25 µs/llamada). Todavía no se sabe qué tipos de llamada se llevan esos ms.
+- **lab3 (construida):**
+  - `hookprof.rs` + `list.rs`: tiempo y llamadas por tipo de hook (`draw`, `draw_indexed`, `srv`, `uav`, `view`, `constants`, `table`, `targets`, `vertex`, `dispatch`, …).
+  - `draw.rs`: fases dentro del draw/bind (`probe`, `prep`, `bind_head`, `bind_stages`, `bind_tail`, `input_buffers`, `targets_used`).
+  - Fast path real: `State::set_targets` con los mismos handles y depth ya resueltos no vuelve a leer descriptores ni a copiar el estado (se cuenta como `targets_same`).
+- **Siguiente (lab4):** atacar el tipo/fase que lidere el desglose de lab3 (p. ej. `bind_stages`, `srv`, `constants`, `table`): recortar trabajo por llamada, evitar locks/copias/búsquedas repetidas, fast paths para estado idéntico con contadores, y A/B.
+- **Aceptación:** bajar de forma clara los ms/frame de hooks (costo por llamada) sin cambios visuales; hitches y p50 mejores. El A/B final se valida con `profile_hooks=off`.
 
-### Fase 1 — Proxy RT / rejilla de vóxeles fuera de la CPU (3–5 días)
-**Problema:** `rtproxy.rs` llena en CPU una rejilla de 128×128×64 (celdas de 0,5 m) con 1 hilo en CPUs ≤12T; los logs muestran 45–574 ms por rejilla y hasta ~40 % de un núcleo en calles llenas, justo cuando el juego necesita CPU. Además la rejilla es gruesa y se refresca cada 0,5–1,5 s.
-- **1A (rápido, según medición):** si dominan `still_ms` (rearme de la grilla estática) o `moving_ms`: refresco incremental por regiones, runs más finos, paralelizar el rearme estático con hilos de prioridad baja, y evitar copias/limpiezas completas.
-- **1B (fuerte):** llevar el llenado a **compute shader en GPU**:
-  - subir una vez los triángulos cuantizados de cada bottom level a un buffer de storage (decodificación sigue en el hilo worker);
-  - compute shader rasteriza instancias estáticas y móviles en la rejilla (capas still/moving) usando el ring de buffers que ya existe en `rtproxy.rs` (`RING_BUFS`, `publish`, `voxels_address`);
-  - `publish` pasa a publicar índice/header y el grid queda en memoria GPU; el camino CPU se conserva como fallback (`LARP_RT_PROXY_GPU=0`) y para tests.
-- **Aprovechar el margen GPU:** rejilla más fina (p. ej. 0,25 m) y refresco más frecuente son gratis en CPU y mejoran sombras/oclusión de los walks (base para Fase 4).
-- **Aceptación:** tiempo CPU de `rtproxy` < 5 % de un núcleo; `ms_a_grid` CPU ~0; sin regresiones visuales ni de tests; FPS p50 y hitches mejoran en calles llenas. Riesgo: sincronización CPU/GPU y layout de bits; mitigado con tests y fallback.
+### Fase 1B — Pipelines e hitches (`pso_wait`)
+- Precalentar pipelines en menú/carga antes de entrar al mundo.
+- Revisar el cap de compilación en mundo (`in_world_pipeline_workers`) y workers de arranque.
+- Evitar que copiar caché entre builds dispare la cola de ~83k pipelines.
+- **Aceptación:** `pso_wait` casi nulo en régimen; menos hitches ≥500 ms (hoy 6, hasta 3 s).
 
-### Fase 2 — Scheduling CPU 4C/8T, subrender y pipelines (2–4 días)
-- **Subrender (`apps/larp/src/subrender.rs`):** medir `LARP_SUBRENDER_WORKERS=5` (título solo) vs 6 (default actual) vs 7, y el costo del scheduler LPT/hoisting; ajustar el default de `default_workers` para ≤8 hilos si conviene. Revisar prioridades/afinidad y oversubscripción (6 hilos de grabación + render + streaming + audio en 4 núcleos).
-- **Pipelines (`crates/larp-gpu/src/pipeline/make.rs`):** eliminar los `pso_wait` de 5–9 s en juego: precalentar pipelines antes de entrar al mundo (aprovechando `prepare-shaders`/espera en menú), mantener la compilación fuera del camino crítico y ajustar el cap en mundo; `LARP_PIPELINE_WORKERS`/`COMPILE_RAM_LOW_MB` según RAM real (16 GB).
-- **Listas (`thin.rs`):** verificar `thin_wait_ms = 0` en régimen con nuestro default; si el costo inline de traducción aparece en `prep_ms`, optimizar los caminos calientes medidos.
-- **Hot paths medidos** en Fase 0 (`descriptor/stage.rs`, `barriers.rs`, `heapfeed.rs`, `draw.rs`): solo cambios guiados por perfil.
-- **Aceptación:** `pso_wait` ~0 en régimen; menos hitches ≥50 ms; p95 de frame time menor en perfil `F` con la misma calidad.
+### Fase 1C — Scheduling 4C/8T
+- A/B de `subrender_workers` (5 vs 6 vs auto) y `in_world_pipeline_workers`.
+- Revisar prioridades/afinidad y oversubscripción (6 hilos de grabación + render + streaming + audio en 4 núcleos).
+- **Aceptación:** menos contención y p95 de frame time menor con el mismo trabajo.
 
-### Fase 3 — Memoria y streaming con presupuestos nativos (2–4 días)
-**Problema:** para fidelidad queremos `stream_budget = 3976` (categorías nativas: texturas ~1029 MB) y `texture_detail` full/1 nivel abajo, pero hoy 1700 recorta texturas a ~434 MB; en 1.1.2 con 3976 y textura 2 niveles aparecieron 53 eventos de presión en 100 min. Además la caché de disco crece ~14 GB y la RAM de 16 GB va justa.
-- Revisar `pager.rs`, `cardmem.rs`, `texevents.rs`, `mips.rs`, `wcdemand.rs`, `heapfeed.rs`, `regions.rs`: política de evicción/residencia (distancia, cobertura en pantalla, antigüedad), evitar copias duplicadas, re-stream asíncrono, `texture_hold`/`copy_budget`/`slab_reuse`/`unmap_evict`.
-- Medir y contener la caché de disco (DStorage) y el working set/paginación en 16 GB (mimalloc, `COMPILE_RAM_LOW_MB`).
-- **Aceptación:** perfil `F` con 0 eventos de presión de streaming en 10 min, sin texturas que descuadran/pop-in, VRAM dentro del target (~5035 MB), sin pérdida de FPS respecto del perfil `1700`.
+### Fase 1D — `rtproxy` fuera de la CPU (22,3 % de un núcleo)
+- **Barato primero:** en ≥8 hilos `threads()` es 1, pero `fill_at` con >48 instancias igual crea un hilo extra y una rejilla propia de 256 KB que luego fusiona; llenar directo en la rejilla cuando hay un solo hilo. Reutilizar/rearmar solo regiones cambiadas en `still`.
+- **Fuerte:** llevar el llenado a compute shader GPU (buffer de triángulos cuantizados, rasterizado de estáticos y móviles en la rejilla, `publish` de header) con fallback CPU (`LARP_RT_PROXY_GPU=0`) y tests de conteo. La GPU está ociosa (0,03 ms/frame).
+- **Aceptación:** `rtproxy` < 5 % de un núcleo; `ms_a_grid` CPU ~0; sin regresiones visuales; base para sombras/AO de Fase 3.
 
-### Fase 4 — Soft RT: GI, AO, sombras y reflejos con más fidelidad (4–8 días)
-Con la GPU aún ociosa (1,9 ms/frame actual), gastar hasta ~10–16 ms/frame en luz sin tocar el cuello CPU:
-- **4A — Luz indirecta (`ambient.rs`):** el stand-in actual promedia 64×36 y aplica en 160×90 sin oclusión real (por eso la sombra/techado se ve plano). Agregar GI aproximada por pantalla con profundidad/normales (rebote de lo iluminado por el sol), AO de contacto y estabilización temporal; conservar el estimador "stabilized" como base y sus modos F10.
-- **4B — Sombras/oclusión con la rejilla nueva:** usar la rejilla de Fase 1 (más fina/frecuente) para AO y sombras suaves/penumbras y transición calle→interior; evitar el look "de juguete" sin luces falsas planas.
-- **4C — Reflejos/especular:** mejorar `LARP_AMBIENT_SPECULAR`, espejos/reflejos sin cielo en interiores y transiciones día/noche; controlar ruido/parpadeo.
-- **Aceptación:** comparación visual con capturas en los mismos encuadres (calle en sombra, interior, noche, reflejos) contra el look de consola/original; sin flicker nuevo; `F` sigue ≥30 fps con GPU <33 ms/frame; CPU extra despreciable; flags para volver al estimador anterior.
+### Fase 2 — Memoria, streaming y perfil de fidelidad
+- Corregir el `settings.ini` de release (hoy 1664×936 / FSR Balanced) al perfil `P` previsto (1920×1080, FSR Performance).
+- Crear perfiles `P` (rendimiento actual) y `F` (fidelidad: densidad/distancia 100 %, textura nativa, `stream_budget 3976`).
+- Revisar `pager.rs`, `cardmem.rs`, `texevents.rs`, `mips.rs` (evicción, residencia, caché de disco, RAM 16 GB) y medir `F`.
+- **Aceptación:** 0 eventos de presión de streaming en 10 min con `F`, VRAM ≤ 5035 MB, sin pop-in ni pérdida de FPS frente a `P`.
 
-### Fase 5 — Cierre y releases por fase
-- Cada fase que pase aceptación se mergea a `main`, se documenta en `docs/betteraura/` y se publica como pre-release (`v1.1.0-alpha.N`) con ZIP y SHA-256; al final `v1.1.0` con perfil `F` por defecto y `P` como opción.
+### Fase 3 — Soft RT: luz, GI, AO, sombras y reflejos con más fidelidad
+Con la GPU ociosa (0,03 ms/frame actual), gastar hasta ~10–16 ms/frame en luz sin tocar el cuello CPU:
+- **3A — Luz indirecta (`ambient.rs`):** GI aproximada por pantalla con profundidad/normales, rebote de lo iluminado por el sol, AO de contacto y estabilización temporal; conservar el estimador actual como fallback.
+- **3B — Sombras/oclusión con la rejilla de Fase 1D:** AO y sombras suaves/penumbras, transición calle→interior; evitar el look "de juguete" con luces planas.
+- **3C — Reflejos/especular:** mejorar `LARP_AMBIENT_SPECULAR`, espejos/reflejos sin cielo en interiores, transiciones día/noche; controlar ruido/parpadeo.
+- **Aceptación:** capturas comparativas en los mismos encuadres (calle en sombra, interior, noche, reflejos) contra el original; sin flicker nuevo; perfil `F` sigue ≥ su FPS de partida con GPU < 33 ms/frame.
+
+### Cierre y releases
+- Cada fase aprobada se documenta en `docs/betteraura/`, se mergea a `main` y se publica como pre-release (`v1.1.0-alpha.N`) con ZIP y SHA-256.
 - `v1.0.0` queda como fallback estable; todo cambio conserva GPL-3.0-or-later, créditos y fuente pública.
+- **Diferido hasta OK explícito del usuario:** launcher propio, logo/icono, rebranding visible AURA→BetterAura y textos en español.
 
-## 4. Reglas de trabajo
+## 3. Reglas de trabajo
 - Una variable por cambio; sin tuning a ciegas; flags de entorno y fallback para todo.
 - No bajar calidad para "llegar" a las métricas: la meta es 30 fps **con** fidelidad.
-- Cada cambio lleva: medición A/B, chequeo visual cuando toca luz/calidad, tests unitarios y commit chico.
-- Si el techo real resulta ser el código del título (no el motor) aun con el overhead de BetterAura minimizado, se documenta y las únicas palancas de calidad se tocan con decisión explícita.
+- Cada build de prueba lleva al menos una optimización real; cada cambio: medición A/B, chequeo visual cuando toca luz/calidad, tests y commit chico.
+- Si el techo real resulta ser el código del título aun minimizando el overhead, se documenta y cualquier palanca de calidad se decide explícitamente.
 
-## 5. Riesgos
+## 4. Riesgos
 | Riesgo | Mitigación |
 |---|---|
 | Rejilla GPU: sincronización/layout distinto al que esperan los shaders | Mantener layout actual del bitset, tests de conteo, fallback CPU por env |
 | Título cerrado y parcheado (subrender/hooks) | Cambios mínimos, flags, volver atrás con datos |
-| RAM 16 GB / VRAM 6 GB con presupuestos nativos | Fase 3 antes de subir fidelidad visual; medir presión |
+| RAM 16 GB / VRAM 6 GB con presupuestos nativos | Fase 2 antes de subir fidelidad visual; medir presión |
 | Comparación visual subjetiva | Capturas fijas, mismo save/hora/clima, revisión lado a lado |
-| Tiempos de build (LTO ~5 min incremental) | Agrupar cambios por tanda, no recompilar por cada línea |
-
-## 6. Próximo paso inmediato (Fase 0)
-1. Compilar `BetterAura-lab` con la instrumentación de `rtproxy` ya commiteada.
-2. Crear `tools/betteraura/analyze-log.mjs` y los perfiles `F`/`P`.
-3. Correr la línea base y cerrar `docs/betteraura/baseline.md`.
-
-Después de eso, empezar Fase 1 por el cuello que marque `still_ms` vs `moving_ms`.
+| Tiempos de build (LTO ~5–17 min) | Agrupar cambios por tanda, no recompilar por cada línea |

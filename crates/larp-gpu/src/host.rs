@@ -18804,16 +18804,74 @@ impl Meter {
                 du2 = crate::resource::DEPTH_UNORDERED[2].load(Ordering::Relaxed),
                 du3 = crate::resource::DEPTH_UNORDERED[3].load(Ordering::Relaxed),
             );
-            let (hook_ns, hook_calls) = crate::list::take_hook_profile();
+            let report = crate::hookprof::take();
+            let mut hook_ns = 0u64;
+            let mut hook_calls = 0u64;
+            for &(ns, calls) in &report.hooks {
+                hook_ns += ns;
+                hook_calls += calls;
+            }
             let hook_ms = hook_ns as f64 / 1e6 / frames;
-            let hook_calls = hook_calls as f64 / frames;
+            let hook_in_frame = hook_calls as f64 / frames;
             tracing::info!(
                 "{fps:.1} fps, {ms:.1} ms/frame ({cpu:.1} ms preparing: copies {copy_ms:.1} ms {copy_mb:.1} MB; {gpu:.1} ms \
                  on the GPU; {back_ms:.1} ms copying back {back_mb:.1} MB), {draws:.0} draws/frame; dropped per frame: \
                  {dropped:.0} without a host pipeline ({making} being made), {indirect:.0} indirect executions; hooks \
-                 {hook_ms:.1} ms/frame in {hook_calls:.0} calls",
+                 {hook_ms:.1} ms/frame in {hook_in_frame:.0} calls",
                 making = crate::pipeline::making(),
             );
+            if !report.hooks_idle() {
+                // BetterAura: time per recorded list call kind, draw/bind phase and
+                // the fast paths that skipped work (LARP_PROFILE_HOOKS=1).
+                let mut hooks: Vec<(&str, f64, f64)> = report
+                    .hooks
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, &(ns, calls))| {
+                        (calls > 0).then(|| {
+                            (crate::hookprof::HOOK_NAMES[i], ns as f64 / 1e6 / frames, calls as f64 / frames)
+                        })
+                    })
+                    .collect();
+                hooks.sort_by(|a, b| b.1.total_cmp(&a.1));
+                let hooks = hooks
+                    .iter()
+                    .map(|(name, ms, calls)| format!("{name} {ms:.1}ms/{calls:.0}"))
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                tracing::info!("hooks breakdown: {hooks}");
+                let phases = report
+                    .phases
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, &(ns, calls))| {
+                        (calls > 0).then(|| {
+                            format!(
+                                "{} {:.1}ms/{:.0}",
+                                crate::hookprof::PHASE_NAMES[i],
+                                ns as f64 / 1e6 / frames,
+                                calls as f64 / frames
+                            )
+                        })
+                    })
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                if !phases.is_empty() {
+                    tracing::info!("hooks phases: {phases}");
+                }
+                let fast = report
+                    .fast
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, &n)| {
+                        (n > 0).then(|| format!("{} {:.0}/f", crate::hookprof::FAST_NAMES[i], n as f64 / frames))
+                    })
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                if !fast.is_empty() {
+                    tracing::info!("hooks fast: {fast}");
+                }
+            }
             crate::cardzones::report();
             crate::rt::proxy_report(); // AURA: the ray tracing proxies' counts (phase 1)
             if let Some(report) = ON_EVERY_REPORT.get() {

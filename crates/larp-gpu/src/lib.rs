@@ -100,6 +100,7 @@ pub mod cardzones;
 mod fillclose;
 mod formatviews;
 mod halves;
+mod hookprof;
 mod host;
 mod indirect;
 pub mod list;
