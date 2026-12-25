@@ -118,6 +118,32 @@
 - `table_list_memo` de lab4: 2.398 almacenamientos, **0 aciertos** → se elimina en lab5.
 - Reporte `tablefill` (último tramo de juego): 42.133 fills; 28.917 listas transitorias + 378 persistentes construidas (324.219 entradas, 101.678 vistas por bytes); 10.838 binds parados hicieron legibles 85.423 entradas; 18.654 listas “carry” con 83.911 entradas acarreadas y **0 listas sin cambios de palabra**; argumentos raíz enviados vs ya iguales: tablas 143.466/81.452, vistas 115.790/75.917, constantes 48.174/542.
 
+### Medición lab5 (515 min de sesión, 66 muestras de juego) y desglose fino
+
+> El log de lab5 quedó en `play.log.err` (el `play.log` sólo tiene la cabecera); el analizador lo lee igual.
+
+| Métrica | lab4 | lab5 |
+|---|---|---|
+| FPS juego p50 / p95 / p99 | 18,3 / 20,3 / 20,3 | 17,3 / 21,7 / 23,0 |
+| `hooks` juego (ms/frame · llamadas) | 299,0 · 143.066 | 275,4 · 133.489 |
+| `draws`/frame | 4.560 | 4.239 |
+| `head_native` / `head_cache` | 106,5 / 10,4 | 102,7 / 10,4 |
+| `bind_stages` | 518,7 (32.521 binds) | 521,4 (31.656 binds) |
+| `stage_tables` | 223,0 | 208,8 (40.969 stands) |
+| `rtproxy` | 10,3 % de 1 núcleo | 6,4 % |
+
+**Subfases nuevas de lab5 (media ms/frame de juego):**
+- `stage_tables` 208,8 = **`table_stand` 164,3** (de eso `table_records` 25,6) + 44,5 ms de validación/colocación fuera de `stand`.
+- `promoted_lookup` 12,5 · `promoted_srv` 24,6 · **`promoted_views` 148,0** · `promoted_samplers` 5,6.
+- `stage_userdata` 20,1 · `root_cbv` 7,8 · `root_srv` 40,2 · `promoted_cbv` 34,3 · `stage_rootuavs` 5,4.
+- Caché de etapa promovida: 2.351 aciertos / 34.396 fallos (6,4 %).
+- La caché transitoria off (lab5) no mostró mejora medible por tabla: `stage_tables` por tabla reconstruida fue 5,12 µs (lab4) vs 5,10 µs (lab5); la diferencia de ms totales siguió la baja de carga (−6,4 % de fills). El valor de lab5 es el desglose: los dos grandes bloques son **`table_stand` (164 ms)** y **`promoted_views` (148 ms)**.
+
+### Medición lab6: allocations en vistas promovidas y subfases restantes
+- `promoted_table_view_fallback` y `list_entry_non_staged` dejan de marcar `#[cold]`.
+- Se elimina la asignación en heap (`Box<View>`) por cada vista promovida que va al fallback / entrada no staged: `Option<View>` en pila y `Option<&View>` en las funciones; antes se hacía `clone()` de un `View` de ~128 bytes + `Box::new` por llamada (probablemente caliente en `promoted_views`, 148 ms/frame).
+- Instrumentación: `head_replay`, `table_entries`, `table_put` (dentro de `table_stand`), `promoted_table_srv`, `promoted_bundle`, `promoted_table_uav`; contadores `promoted_table_calls`, `promoted_fallback_calls`, `table_srv_slot_hits/misses`.
+
 ### Protocolo de prueba (laboratorios)
 1. Cada build nuevo va a su propia carpeta `BetterAura-labN\BetterAura`, copiando saves y `game-dir.txt` del laboratorio anterior, sin `cache-betteraura\pipelines` (el manifiesto liga el hash del exe; copiarlo dispara ~83k pipelines a compilar) y conservando `dstorage`/`shaders`.
 2. Primera entrada en frío: dejar que compile los pipelines que el mundo pide; después jugar normal 10–15 min por la misma zona/ruta.
@@ -131,10 +157,11 @@
 **Datos (lab3):** el costo está en `bind_stages` (~16 µs/bind × 34,4 mil binds/frame); ~20 mil binds/frame son `ExecuteIndirect`, fuera de `with_state`. Los setters de estado son baratos (µs/call 0,1–0,2).
 - **lab3 (medida):** desglose por tipo de hook y fases del draw/bind; fast path `set_targets` (acertó 26–43/frame: chico).
 - **lab4 (medida):** subfases de `bind` y contadores de camino (ver tabla arriba). El memo de `stage_lists` no acertó nunca; `rtproxy` con 1 hilo llena directo.
-- **lab5 (en construcción):**
-  - **optimización real:** caché de tablas transitorias idénticas **off por defecto** (`LARP_TRANSIENT_TABLE_CACHE=1/on` la reactiva, `=probe` la cuenta): medía 2,3 % de aciertos y pagaba hash + copia compacta en 32.174 fallos/frame; se elimina el memo muerto de lab4 y el gasto asociado;
-  - instrumentación más fina: `table_stand` y `table_records` (snapshot de records) dentro de `stage_tables`; `promoted_lookup` / `promoted_srv` / `promoted_views` / `promoted_samplers`; `root_cbv` / `root_srv` / `promoted_cbv`; `hookprof::on` inline.
-- **Siguiente (lab6):** atacar la parte que quede líder en lab5: `table_stand` (rebuild/carry de tablas recién llenadas) o la resolución promovida (`promoted_srv`/`promoted_views`); recortar trabajo por bind de los `ExecuteIndirect` y dispatches; fast paths con contadores; A/B.
+- **lab5 (medida):** caché transitoria off por defecto; sin mejora medible por tabla (5,10 vs 5,12 µs). Desglose fino: `table_stand` 164,3 ms (de `stage_tables` 208,8) y `promoted_views` 148,0 ms; `promoted_cbv` 34,3; `root_srv` 40,2.
+- **lab6 (en construcción):**
+  - **optimización real:** quitar las asignaciones `Box<View>` (clone de ~128 B + malloc/free) en `promoted_table_view_fallback` y `list_entry_non_staged`, usando `Option<View>` en pila / `Option<&View>`; quitar `#[cold]` de esas dos funciones que resultan calientes en este título;
+  - instrumentación: `head_replay`, `table_entries`, `table_put`; `promoted_table_srv` / `promoted_bundle` / `promoted_table_uav`; contadores `promoted_table_calls`, `promoted_fallback_calls`, `table_srv_slot_hits/misses` para dimensionar el fallback y la caché de slots por lista.
+- **Siguiente (lab7):** con lab6, atacar `table_stand` (entries/loop/put, `list_entry`) y/o `promoted_views` según el reparto; probar el A/B limpio con `profile_hooks=off` cuando la ganancia acumulada lo justifique.
 - **Aceptación:** bajar de forma clara `bind_stages` y el FPS p50 en juego real; sin cambios visuales; el A/B final de FPS se valida con `profile_hooks=off`.
 
 ### Fase 1B — Pipelines e hitches (`pso_wait`)

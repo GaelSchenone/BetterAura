@@ -71,8 +71,10 @@ pub(crate) enum Phase {
     Probe,
     /// `mirror_part` and the quad pipeline pick.
     Prep,
-    /// Bind start through descriptor heaps, root signature and pipeline set
-    /// (native host calls included).
+    /// Bind start through pipeline/root cache checks, before the heap, root
+    /// signature and pipeline host calls.
+    HeadReplay,
+    /// Descriptor heaps, root signature and pipeline set (native host calls).
     HeadNative,
     /// After the pipeline set through the cache/epoch preparation before the
     /// stage loop.
@@ -94,11 +96,23 @@ pub(crate) enum Phase {
     TableStand,
     /// The record snapshot read of one table's `stand()` (nested in `TableStand`).
     TableRecords,
+    /// The layout decode (`tablefill::entries`) of one table's `stand()`
+    /// (nested in `TableStand`).
+    TableEntries,
+    /// The changed list words placed in the list's scratch (nested in
+    /// `TableStand`).
+    TablePut,
     /// Promoted stage cache eligibility, lookup and pending setup.
     PromotedLookup,
     /// Promoted root SRVs of one stage.
     PromotedSrv,
-    /// Promoted table SRVs/bundles/UAVs of one stage.
+    /// Promoted table SRVs loop of one stage.
+    PromotedTableSrv,
+    /// Promoted SRV bundle of one stage.
+    PromotedBundle,
+    /// Promoted table UAVs loop of one stage.
+    PromotedTableUav,
+    /// Rest of the promoted block of one stage (UAV bundle).
     PromotedViews,
     /// Promoted sampler tables of one stage.
     PromotedSamplers,
@@ -117,6 +131,7 @@ pub(crate) const PHASE_COUNT: usize = Phase::StageRootUavs as usize + 1;
 pub(crate) const PHASE_NAMES: [&str; PHASE_COUNT] = [
     "probe",
     "prep",
+    "head_replay",
     "head_native",
     "head_cache",
     "bind_stages",
@@ -127,8 +142,13 @@ pub(crate) const PHASE_NAMES: [&str; PHASE_COUNT] = [
     "stage_tables",
     "table_stand",
     "table_records",
+    "table_entries",
+    "table_put",
     "promoted_lookup",
     "promoted_srv",
+    "promoted_table_srv",
+    "promoted_bundle",
+    "promoted_table_uav",
     "promoted_views",
     "promoted_samplers",
     "stage_userdata",
@@ -166,8 +186,15 @@ pub(crate) enum Fast {
     /// Promoted stage cache hits and misses.
     PromotedHits,
     PromotedMisses,
+    /// Calls to promoted table view resolution and how many took the
+    /// fallback path (per-list slot cache/make).
+    PromotedTableViewCalls,
+    PromotedFallbackCalls,
+    /// Per-list table SRV slot cache hits and misses.
+    TableSrvSlotHits,
+    TableSrvSlotMisses,
 }
-pub(crate) const FAST_COUNT: usize = Fast::PromotedMisses as usize + 1;
+pub(crate) const FAST_COUNT: usize = Fast::TableSrvSlotMisses as usize + 1;
 pub(crate) const FAST_NAMES: [&str; FAST_COUNT] = [
     "targets_same",
     "table_fills",
@@ -182,6 +209,10 @@ pub(crate) const FAST_NAMES: [&str; FAST_COUNT] = [
     "transient_misses",
     "promoted_hits",
     "promoted_misses",
+    "promoted_table_calls",
+    "promoted_fallback_calls",
+    "table_srv_slot_hits",
+    "table_srv_slot_misses",
 ];
 
 #[repr(align(64))]

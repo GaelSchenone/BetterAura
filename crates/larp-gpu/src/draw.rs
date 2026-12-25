@@ -7206,6 +7206,7 @@ impl State {
         }
         #[cfg(feature = "diagnostics")]
         self.watch_picks(p, compute);
+        hookprof::mark(Phase::HeadReplay, &mut prof);
         // Heaps first: a root signature with directly indexed heaps must be
         // set after them.
         if self.host_heaps != self.heaps {
@@ -7642,6 +7643,7 @@ impl State {
                             unsafe { self.sent.set(list, compute, param, Arg::Table, handle.ptr) };
                         }
                     }
+                    hookprof::mark(Phase::PromotedTableSrv, &mut sp);
                     if let Some(bundle) = &stage.promoted_bundle {
                         let mut steady = true;
                         let Some(first) = self.promoted_bundle_slot(
@@ -7669,6 +7671,7 @@ impl State {
                         // bound view heap, each a shape-verified live (or null) SRV.
                         unsafe { self.sent.set(list, compute, bundle.param, Arg::Table, handle_ptr) };
                     }
+                    hookprof::mark(Phase::PromotedBundle, &mut sp);
                     if !stage.promoted_table_uavs.is_empty() {
                         let mut tuav_buf = [const { std::mem::MaybeUninit::<[u64; 4]>::uninit() }; PROMOTED_BATCH];
                         let (tuav_records, tuav_valid) = if stage.promoted_table_uavs.len() >= 2
@@ -7732,6 +7735,7 @@ impl State {
                             unsafe { self.sent.set(list, compute, param, Arg::Table, host.gpu_handle(slot).ptr) };
                         }
                     }
+                    hookprof::mark(Phase::PromotedTableUav, &mut sp);
                     if let Some(uav_bundle) = &stage.promoted_uav_bundle {
                         let mut unused_steady = false;
                         let mut uav_synced = false;
@@ -10906,6 +10910,9 @@ impl State {
         steady_out: &mut bool,
     ) -> Option<(u32, u32)> {
         use crate::descriptor::{DecodedRecord, stage};
+        if hookprof::on() {
+            hookprof::add_fast(Fast::PromotedTableViewCalls, 1);
+        }
         let uav = kind == ResourceType::Uav;
         let is_raw_view = (encoded_shape & 0x3F) == 11;
         let is_raw_srv = is_raw_view && !uav;
@@ -11052,7 +11059,7 @@ impl State {
         let mut already_readable = false;
         let mut raw_reinterpreted_srv = false;
         let mut from_fast = false;
-        let fallback_view: Option<Box<View>> = if let Some((base, slots)) = staged_here {
+        let fallback_view: Option<View> = if let Some((base, slots)) = staged_here {
             let staged = match stage::probe_or_take(
                 &r,
                 &self.live,
@@ -11114,7 +11121,7 @@ impl State {
                             *seen_synced = false;
                             return self.promoted_table_view_fallback(
                                 list, host, heap_key, &r, base_shape, encoded_shape, kind, is_raw_view,
-                                is_raw_srv, is_raw_uav, false, false, Some(view), steady_out,
+                                is_raw_srv, is_raw_uav, false, false, Some(view.as_ref()), steady_out,
                             );
                         }
                         PromotedTake::Null => {
@@ -11155,7 +11162,7 @@ impl State {
                             *seen_synced = false;
                             return self.promoted_table_view_fallback(
                                 list, host, heap_key, &r, base_shape, encoded_shape, kind, is_raw_view,
-                                is_raw_srv, is_raw_uav, false, false, Some(view), steady_out,
+                                is_raw_srv, is_raw_uav, false, false, Some(view.as_ref()), steady_out,
                             );
                         }
                         PromotedTake::Null => {
@@ -11210,20 +11217,20 @@ impl State {
                 if is_raw_uav && actual == (crate::descriptor::host::UAV_SHAPE | 10) {
                     *steady_out = false;
                     already_readable = true;
-                    Some(Box::new(fast.taken.view().clone()))
+                    Some(fast.taken.view().clone())
                 } else if is_raw_srv && actual == 10 {
                     if !view_steady {
                         *steady_out = false;
                     }
                     already_readable = true;
                     raw_reinterpreted_srv = true;
-                    Some(Box::new(fast.taken.view().clone()))
+                    Some(fast.taken.view().clone())
                 } else if adapt(actual) {
                     if !view_steady {
                         *steady_out = false;
                     }
                     already_readable = true;
-                    array_view(fast.taken.view(), base_shape).map(Box::new)
+                    array_view(fast.taken.view(), base_shape)
                 } else {
                     inc_promoted_table_srv(8);
                     note_shape_mismatch(uav, base_shape, actual);
@@ -11233,17 +11240,15 @@ impl State {
                 None
             }
         } else {
-            crate::descriptor::view_of_record(&r).map(Box::new)
+            crate::descriptor::view_of_record(&r)
         };
         *seen_synced = false;
         self.promoted_table_view_fallback(
             list, host, heap_key, &r, base_shape, encoded_shape, kind, is_raw_view, is_raw_srv,
-            is_raw_uav, already_readable, raw_reinterpreted_srv, fallback_view, steady_out,
+            is_raw_uav, already_readable, raw_reinterpreted_srv, fallback_view.as_ref(), steady_out,
         )
     }
 
-    #[cold]
-    #[allow(clippy::too_many_arguments)]
     fn promoted_table_view_fallback(
         &mut self,
         list: &HostList,
@@ -11258,9 +11263,12 @@ impl State {
         is_raw_uav: bool,
         already_readable: bool,
         raw_reinterpreted_srv: bool,
-        fallback_view: Option<Box<View>>,
+        fallback_view: Option<&View>,
         steady_out: &mut bool,
     ) -> Option<(u32, u32)> {
+        if hookprof::on() {
+            hookprof::add_fast(Fast::PromotedFallbackCalls, 1);
+        }
         let uav = kind == ResourceType::Uav;
         // Fallback path: non-staged, second-heap, or raw-reinterpreted typed buffer UAV,
         // cached per list.
@@ -11274,13 +11282,19 @@ impl State {
         let slot_key = (heap_key, r.i, r.generation, if uav { base_shape } else { encoded_shape });
         if let Some(cached) = self.table_srv_slot_cache.get_mut(&slot_key) {
             let binding = cached
-                .reuse(kind, already_readable, list.texture_writes(), || readable(list, kind, &view, None))
+                .reuse(kind, already_readable, list.texture_writes(), || readable(list, kind, view, None))
                 .ok()?;
             if cached.steady.is_none() || uav {
                 *steady_out = false;
             }
+            if hookprof::on() {
+                hookprof::add_fast(Fast::TableSrvSlotHits, 1);
+            }
             inc_promoted_table_srv(if is_raw_srv { 9 } else { 6 });
             return Some(binding);
+        }
+        if hookprof::on() {
+            hookprof::add_fast(Fast::TableSrvSlotMisses, 1);
         }
         if let Some(binding) = self.cached_placeholder(slot_key, steady_out) {
             inc_promoted_table_srv(if is_raw_srv { 9 } else { 6 });
@@ -11288,7 +11302,7 @@ impl State {
         }
         if is_raw_srv {
             if !self.upload_blocks.is_empty()
-                && let Some((address, len)) = crate::descriptor::host::buffer_range(&view)
+                && let Some((address, len)) = crate::descriptor::host::buffer_range(view)
                 && len >= 4
                 && address.is_multiple_of(4)
                 && self.in_upload_block(address)
@@ -11303,7 +11317,7 @@ impl State {
                     return Some(self.insert_promoted_raw_srv(slot_key, slot, bias, steady_out));
                 }
             }
-            if let Some((shadow, address, len)) = crate::descriptor::host::try_buffer_copy(&view).ok()?
+            if let Some((shadow, address, len)) = crate::descriptor::host::try_buffer_copy(view).ok()?
                 && len >= 4
                 && address.is_multiple_of(4)
                 && !crate::shadow::in_null_page(address)
@@ -11342,13 +11356,13 @@ impl State {
         }
         let slot = self.single(heap_key, host)?;
         let made = if is_raw_uav {
-            host.make_held_raw_uav(slot, &view)
+            host.make_held_raw_uav(slot, view)
         } else {
-            host.make_held(slot, &view)
+            host.make_held(slot, view)
         };
         let made = self.finish_held_view(heap_key, slot, made).ok()?;
         // The staged path tracks its own readiness in Seen.
-        let steady = if already_readable { None } else { readable(list, kind, &view, None).ok()? };
+        let steady = if already_readable { None } else { readable(list, kind, view, None).ok()? };
         let actual = host.slot_shape(slot);
         if actual == base_shape {
             let bias = if is_raw_view { u32::from(host.slot_shift(slot)) } else { 0 };
@@ -11915,7 +11929,12 @@ impl State {
             }
             built.entries.clear();
             built.bytes.clear();
-            tablefill::entries(described, &mut built.entries)?
+            let entries_at = hookprof::on().then(std::time::Instant::now);
+            let entries_count = tablefill::entries(described, &mut built.entries)?;
+            if let Some(t) = entries_at {
+                hookprof::add_phase(Phase::TableEntries, t.elapsed().as_nanos() as u64);
+            }
+            entries_count
         };
         // tablefill::entries excludes indices >= count. Only use the
         // unchecked layout batch when the entire new layout fits.
@@ -12099,7 +12118,12 @@ impl State {
                 built.refresh_shifts(host);
             }
             if changed {
-                (built.chunk, built.offset) = self.put(list, heap_key, host, &built.words)?;
+                let put_at = hookprof::on().then(std::time::Instant::now);
+                let placed_words = self.put(list, heap_key, host, &built.words)?;
+                if let Some(t) = put_at {
+                    hookprof::add_phase(Phase::TablePut, t.elapsed().as_nanos() as u64);
+                }
+                (built.chunk, built.offset) = placed_words;
             }
             (built.part, built.list, built.live, built.heap, built.writes) =
                 (self.part, list.id(), self.live.serial(), heap_key, writes);
@@ -12164,7 +12188,12 @@ impl State {
             built.lasts_mask = lasts_mask;
             built.refresh_shifts(host);
             if changed {
-                (built.chunk, built.offset) = self.put(list, heap_key, host, &built.words)?;
+                let put_at = hookprof::on().then(std::time::Instant::now);
+                let placed_words = self.put(list, heap_key, host, &built.words)?;
+                if let Some(t) = put_at {
+                    hookprof::add_phase(Phase::TablePut, t.elapsed().as_nanos() as u64);
+                }
+                (built.chunk, built.offset) = placed_words;
             }
             built.counts = now;
             return Some(());
@@ -12250,7 +12279,12 @@ impl State {
         if changed {
             built.refresh_shifts(host);
             // Earlier recorded draws must keep the old list of words.
-            (built.chunk, built.offset) = self.put(list, heap_key, host, &built.words)?;
+            let put_at = hookprof::on().then(std::time::Instant::now);
+            let placed_words = self.put(list, heap_key, host, &built.words)?;
+            if let Some(t) = put_at {
+                hookprof::add_phase(Phase::TablePut, t.elapsed().as_nanos() as u64);
+            }
+            (built.chunk, built.offset) = placed_words;
         }
         if !stands {
             // (A list just built: not a bind of a standing list.)
@@ -12655,7 +12689,7 @@ impl State {
                 crate::nullviews::note(crate::nullviews::buffer_why(crate::nullviews::last()), 0, 0, _view);
             }
         };
-        let view: Option<Box<View>> = match (record, staged_here) {
+        let view: Option<View> = match (record, staged_here) {
             (Some(r), Some((base, slots))) => {
                 let mut from_fast = false;
                 let fast = match stage::probe_or_take(
@@ -12709,7 +12743,7 @@ impl State {
                         Got::Direct(view) | Got::Other(view) => {
                             let _ = view;
                             return self.list_entry_non_staged(
-                                list, host, heap_key, kind, read, kept, Some(view),
+                                list, host, heap_key, kind, read, kept, Some(view.as_ref()),
                             );
                         }
                         Got::Refused(view) => {
@@ -12784,17 +12818,16 @@ impl State {
                 None
             }
             _ => {
-                let view = decoded_view(decoded).map(Box::new);
-                if record.is_some() && view.as_deref().is_some_and(|v| !matches!(v, View::Constant(..))) {
+                let view = decoded_view(decoded);
+                if record.is_some() && view.as_ref().is_some_and(|v| !matches!(v, View::Constant(..))) {
                     count(elsewhere_kind);
                 }
                 view
             }
         };
-        self.list_entry_non_staged(list, host, heap_key, kind, read, kept, view)
+        self.list_entry_non_staged(list, host, heap_key, kind, read, kept, view.as_ref())
     }
 
-    #[cold]
     #[allow(clippy::too_many_arguments)]
     fn list_entry_non_staged(
         &mut self,
@@ -12804,7 +12837,7 @@ impl State {
         kind: ResourceType,
         read: bool,
         kept: Option<(Own, u32)>,
-        view: Option<Box<View>>,
+        view: Option<&View>,
     ) -> Option<Entry> {
         #[cfg(feature = "diagnostics")]
         use crate::descriptor::host::drawstat;
@@ -12832,13 +12865,13 @@ impl State {
             }
         };
         let constants = |word: u32| Some(Entry { word, owed: false, lasts: Lasts::List, own: Own::Place });
-        if matches!(view.as_deref(), Some(View::Constant(..)))
+        if matches!(view, Some(View::Constant(..)))
             && let Some(word) = kept_as(Own::Place)
         {
             count(constant_kind);
             return constants(word);
         }
-        match view.as_deref() {
+        match view {
             Some(&View::Constant(address, size)) if address == 0 || size == 0 => {
                 let index = self.null_constants(heap_key, host)?;
                 count(constant_kind);
