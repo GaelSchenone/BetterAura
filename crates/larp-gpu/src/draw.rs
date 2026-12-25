@@ -719,6 +719,8 @@ pub(crate) struct State {
     own_table_cache: crate::host::FastMap<(usize, u64, usize), (usize, u64, usize)>,
     /// 1-entry MRU for `list_views`: `(heap_key, chunk, view_slot)`.
     last_list_view: (usize, usize, u32),
+    /// Last in-place table list result of a stage ([`TableListMemo`]).
+    table_list_memo: Option<TableListMemo>,
     /// Per-list scratch-word slab sub-allocator for [`State::place`].
     place_slab: PlaceSlab,
     /// Cached `stage::region_in(&host.heap)` result for `self.heaps[0]`:
@@ -1302,6 +1304,33 @@ struct Scratch {
     // Allocate on first use. Each stage can then borrow the rest of State
     // while moving just one pointer out and back.
     tables: Option<Box<TableScratch>>,
+}
+
+/// A stage's table as recorded by [`TableListMemo`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct MemoTable {
+    slot: u8,
+    table: u64,
+    described: Described,
+    writes: u64,
+}
+
+/// Last result of a stage's tables read in place, all standing: the list view
+/// and offsets to give back when nothing they rest on moved. A rebuild or a
+/// table that needs its own words is not memoized.
+struct TableListMemo {
+    plan: usize,
+    compute: bool,
+    list_id: u64,
+    part: u64,
+    live: u64,
+    heap_key: usize,
+    staged_here: Option<(u32, u32)>,
+    transient_fill_gen: u64,
+    counts: Counts,
+    view: u64,
+    made: smallvec::SmallVec<[(u8, u32); 8]>,
+    tables: smallvec::SmallVec<[MemoTable; 8]>,
 }
 
 /// Temporary data for the tables of one shader stage.
@@ -2827,6 +2856,7 @@ impl State {
         self.null_shape_slots.clear();
         self.bundle_slots = SingleSlots::default();
         self.last_list_view = (0, 0, 0);
+        self.table_list_memo = None;
         self.place_slab.clear();
         self.tables_gone = true;
     }
@@ -5960,6 +5990,7 @@ impl State {
             own_cache_list,
             own_table_cache,
             last_list_view,
+            table_list_memo,
             place_slab,
             last_staged_heap,
             last_sig,
@@ -6075,6 +6106,7 @@ impl State {
         *own_cache_list = 0;
         own_table_cache.reuse();
         *last_list_view = (0, 0, 0);
+        *table_list_memo = None;
         place_slab.clear();
         *last_staged_heap = (0, None);
         *last_sig = (0, 0, None);
@@ -6406,6 +6438,9 @@ impl State {
     /// (`crate::tablefill::noted`, on the thread that filled it: a list
     /// written down is translated on another, `crate::list::thin`).
     pub(crate) fn set_table_noted(&mut self, compute: bool, slot: u32, handle: u64, noted: Option<u64>) {
+        if noted.is_none() && hookprof::on() {
+            hookprof::add_fast(Fast::TableRebinds, 1);
+        }
         let slots = &mut self.table_slots[usize::from(compute)];
         let s = slot as usize;
         if slots.len() <= s {
@@ -6507,7 +6542,7 @@ impl State {
             && self.target_handles.iter().eq(handles.iter())
         {
             if hookprof::on() {
-                hookprof::add_fast(Fast::TargetsSame);
+                hookprof::add_fast(Fast::TargetsSame, 1);
             }
             return;
         }
@@ -7283,6 +7318,7 @@ impl State {
             // The title may release the pipeline before it submits the list.
             self.keep_unk(list, self.host_pipeline, p.pso_unk.as_ref());
         }
+        hookprof::mark(Phase::HeadNative, &mut prof);
         // Hoist per-draw invariant view-heap, live-serial, and epoch setup once
         // across all stages (VS/MS + PS) instead of repeating it 2-3 times per draw.
         let (mut any_lists, mut any_promoted_srvs, mut any_promoted_views, mut any_promoted_cbvs) =
@@ -7348,7 +7384,7 @@ impl State {
         } else {
             None
         };
-        hookprof::mark(Phase::BindHead, &mut prof);
+        hookprof::mark(Phase::HeadCache, &mut prof);
         #[cfg(feature = "diagnostics")]
         let promoted_cache_on = self.flags.promoted_stage_cache && !crate::shows::stale_any();
         #[cfg(not(feature = "diagnostics"))]
@@ -7356,8 +7392,15 @@ impl State {
         let pso_raw = p.pso.as_raw() as usize;
         let mut writes_or_replaced = false;
         for stage in &p.stages {
+            let mut sp = prof.is_some().then(std::time::Instant::now);
             let t = stage.translated();
             let plan = &stage.plan;
+            if prof.is_some() {
+                hookprof::add_fast(Fast::Stages, 1);
+                if plan.lists {
+                    hookprof::add_fast(Fast::ListsStages, 1);
+                }
+            }
             // Diagnostics, with the fed heap's check: what the stage's roots
             // and tables ask of the fed heap is this program's.
             #[cfg(feature = "diagnostics")]
@@ -7387,6 +7430,7 @@ impl State {
             // its view tables through lists (`t<SLOT_TABLES>`).
             let mut made = std::mem::take(&mut self.scratch.made);
             made.clear();
+            hookprof::mark(Phase::StagePre, &mut sp);
             let list_view = if plan.lists {
                 self.table_lists(list, t, plan, compute, list_ctx, &mut made)
             } else {
@@ -7428,6 +7472,7 @@ impl State {
                 None
             };
             self.sent.sync_epochs(compute, epochs(), p.static_data_params, p.rtas_params);
+            hookprof::mark(Phase::StageTables, &mut sp);
             let has_promoted_views = !stage.promoted_table_srvs.is_empty()
                 || stage.promoted_bundle.is_some()
                 || !stage.promoted_table_uavs.is_empty()
@@ -7463,9 +7508,15 @@ impl State {
                 });
                 let roots = if compute { &self.compute } else { &self.graphics };
                 let table_slots = &self.table_slots[usize::from(compute)];
-                if let Some((set_idx, way_idx)) =
-                    self.promoted_stage_cache.lookup(stage_ptr, pso_raw, compute, roots, table_slots)
-                {
+                let promoted_lookup =
+                    self.promoted_stage_cache.lookup(stage_ptr, pso_raw, compute, roots, table_slots);
+                if prof.is_some() {
+                    hookprof::add_fast(
+                        if promoted_lookup.is_some() { Fast::PromotedHits } else { Fast::PromotedMisses },
+                        1,
+                    );
+                }
+                if let Some((set_idx, way_idx)) = promoted_lookup {
                     let entry = self.promoted_stage_cache.entry(set_idx, way_idx);
                     promoted_srv_shifts = entry.promoted_srv_shifts;
                     let srv_table_len = usize::from(entry.srv_table_len);
@@ -7742,6 +7793,7 @@ impl State {
                 // SAFETY: an open list; `count` slots inside the bound sampler heap.
                 unsafe { self.sent.set(list, compute, param, Arg::Table, handle) };
             }
+            hookprof::mark(Phase::StagePromoted, &mut sp);
             if let Some((param, dwords)) = stage.user_data {
                 let dwords = dwords as usize;
                 let mut stack_values = [const { std::mem::MaybeUninit::<u32>::uninit() }; 64];
@@ -7805,6 +7857,7 @@ impl State {
                 }
             }
             self.scratch.made = made;
+            hookprof::mark(Phase::StageUserData, &mut sp);
             // The instance arrays of the top levels bound to the structure views (`crate::rt`).
             let mut arrays = [None; larp_shader::emit::sites::RTAS_VIEWS as usize];
             for (views, srv) in [(&stage.root_cbvs, false), (&stage.root_srvs, true)] {
@@ -7987,6 +8040,7 @@ impl State {
                     crate::descriptor::stage::moved(),
                 );
             }
+            hookprof::mark(Phase::StageRootViews, &mut sp);
             for &(slot, param) in &stage.root_uavs {
                 if crate::rt::is_positions_slot(slot) {
                     // Ours: the positions' pool, or the instance array of the top level bound
@@ -8035,6 +8089,7 @@ impl State {
                 #[cfg(feature = "diagnostics")]
                 crate::nullviews::root_made(stage.shader.stage, &stage.shader.hash);
             }
+            hookprof::mark(Phase::StageRootUavs, &mut sp);
         }
         hookprof::mark(Phase::BindStages, &mut prof);
         self.sent.sync_epochs(compute, epochs(), p.static_data_params, p.rtas_params);
@@ -9905,6 +9960,7 @@ impl State {
         self.bundle_cache.clear();
         self.bundle_records.clear();
         self.promoted_stage_cache.invalidate();
+        self.table_list_memo = None;
     }
 
     #[inline]
@@ -11418,14 +11474,63 @@ impl State {
                 objects: self.seen.objects_emptied,
             }
         };
+        let prof = hookprof::on();
         self.staged_memo.observe_move(now.moved);
         if !t.host.half_views.is_empty() {
             crate::halves::add(crate::halves::N::Binds, 1);
         }
+        // BetterAura: a stage whose tables were all read standing in place gave
+        // this list view and offsets; something they rest on moving (fill, move,
+        // heap, list part, epoch or counts) invalidates the memo.
+        let plan_key = std::ptr::from_ref(plan) as usize;
+        let compute_idx = usize::from(compute);
+        let live = self.live.serial();
+        let transient_fill_gen = self.promoted_stage_cache.transient_fill_gen;
+        if let Some(m) = &self.table_list_memo
+            && m.plan == plan_key
+            && m.compute == compute
+            && m.list_id == list_id
+            && m.part == self.part
+            && m.live == live
+            && m.heap_key == heap_key
+            && m.staged_here == staged_here
+            && m.transient_fill_gen == transient_fill_gen
+            && m.counts == now
+            && m.tables.len() == plan.tables.len()
+        {
+            let roots = self.roots_ref(compute);
+            let slots = &self.table_slots[compute_idx];
+            let valid = m.tables.iter().zip(&plan.tables).all(|(mt, tp)| {
+                mt.slot == tp.slot
+                    && matches!(roots.get(usize::from(mt.slot)), Some(&Root::Table(t)) if t == mt.table)
+                    && slots
+                        .get(usize::from(mt.slot))
+                        .is_some_and(|st| st.table == mt.table && st.described == mt.described)
+                    && match mt.described {
+                        Described::Persistent(i) => crate::tablefill::writes(i) == mt.writes,
+                        _ => true,
+                    }
+            });
+            if valid {
+                if prof {
+                    hookprof::add_fast(Fast::TableListMemoHits, 1);
+                }
+                if !m.made.is_empty() {
+                    made.extend(m.made.iter().copied());
+                }
+                return Some(D3D12_GPU_DESCRIPTOR_HANDLE { ptr: m.view });
+            }
+        }
+        let mut memo_ok = !plan.tables.is_empty();
+        let mut memo_tables: smallvec::SmallVec<[MemoTable; 8]> = smallvec::SmallVec::new();
         let mut last_own_cache_key: Option<(usize, u64, usize)> = None;
         for table_plan in &plan.tables {
+            if prof {
+                hookprof::add_fast(Fast::TablesVisited, 1);
+            }
             let slot = table_plan.slot;
             let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(slot)) else {
+                memo_ok = false;
                 continue;
             };
             // A table of another heap (samplers): as without lists, its
@@ -11434,6 +11539,7 @@ impl State {
             // is a sampler heap: the table is of the view heap exactly
             // when it lies in it.)
             let Some(first) = heap.index(table) else {
+                memo_ok = false;
                 self.mirror_sampler_used(list, &table_plan.used, compute);
                 continue;
             };
@@ -11460,6 +11566,9 @@ impl State {
             // The entries the stage reads beside those it names: those it
             // selects by a root constant, those it moves halves through (a
             // range of several views names only its first).
+            if !table_plan.indexed.is_empty() || !table_plan.halves.is_empty() {
+                memo_ok = false;
+            }
             let picks: &[u32] = if table_plan.indexed.is_empty() && table_plan.halves.last().is_none_or(|&k| k < LIST_MOST) {
                 &table_plan.halves
             } else {
@@ -11548,6 +11657,9 @@ impl State {
                 });
                 rebuilt.insert(built)
             };
+            if prof {
+                hookprof::add_fast(if captured { Fast::TablesRebuilt } else { Fast::TablesStood }, 1);
+            }
             // Extract standing-list metadata directly from `built` before
             // putting it back, avoiding a redundant third `built_ref` lookup.
             let len = built.words.len();
@@ -11604,6 +11716,11 @@ impl State {
             }
             let needs_own = !twins.is_empty() || !viewed.is_empty() || pack_shifts;
             let placed = built.placement(slot, at, reach, needs_own, cached_own);
+            if stood.is_none() || needs_own || placed.is_none() || !table_plan.half_dwords.is_empty() {
+                memo_ok = false;
+            } else {
+                memo_tables.push(MemoTable { slot, table, described, writes });
+            }
             let own_start = if stood.is_some() && placed.is_none() {
                 let start = words.len();
                 words.extend_from_slice(&built.words);
@@ -11807,6 +11924,25 @@ impl State {
         if !lone {
             made.extend(starts.iter().map(|p| (p.slot, (p.offset * 8) as u32)));
         }
+        if memo_ok && !lone && words.is_empty() && all_in_target && plan.tables.len() == memo_tables.len() {
+            self.table_list_memo = Some(TableListMemo {
+                plan: plan_key,
+                compute,
+                list_id,
+                part: self.part,
+                live,
+                heap_key,
+                staged_here,
+                transient_fill_gen,
+                counts: now,
+                view: host.gpu_handle(view).ptr,
+                made: made.iter().copied().collect(),
+                tables: memo_tables,
+            });
+            if prof {
+                hookprof::add_fast(Fast::TableListMemoStores, 1);
+            }
+        }
         Some(host.gpu_handle(view))
     }
 
@@ -11899,7 +12035,11 @@ impl State {
             {
                 self.transient_tables.sync(self.part, scope);
                 let hash = TransientTableCache::hash(layout, count, &built.entries, &snapshot.entries);
+                let prof = hookprof::on();
                 if let Some(saved) = self.transient_tables.lookup(hash, layout, count, &built.entries, &snapshot.entries) {
+                    if prof {
+                        hookprof::add_fast(Fast::TransientHits, 1);
+                    }
                     hit = true;
                     if matches!(mode, TransientMode::Reuse) {
                         saved.restore_into(built, host.title_null());
@@ -11910,6 +12050,9 @@ impl State {
                         });
                     }
                 } else {
+                    if prof {
+                        hookprof::add_fast(Fast::TransientMisses, 1);
+                    }
                     insert = Some((hash, (base, slots)));
                 }
             }
@@ -13020,6 +13163,7 @@ impl State {
         self.const_raw_srv.retain(|&(heap, ..), index| keep(heap, *index));
         self.table_srv_slot_cache.retain(|&(heap, ..), binding| keep(heap, binding.slot));
         self.last_list_view = (0, 0, 0);
+        self.table_list_memo = None;
         self.singles = singles;
         self.bundle_slots = bundle_slots;
         self.held.truncate(held);

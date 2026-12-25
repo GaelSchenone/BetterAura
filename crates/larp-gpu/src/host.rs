@@ -18871,6 +18871,7 @@ impl Meter {
                 if !fast.is_empty() {
                     tracing::info!("hooks fast: {fast}");
                 }
+                crate::tablefill::report(frames);
             }
             crate::cardzones::report();
             crate::rt::proxy_report(); // AURA: the ray tracing proxies' counts (phase 1)

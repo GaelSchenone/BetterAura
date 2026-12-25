@@ -78,6 +78,9 @@ thread_local! {
 /// and the first said.
 pub fn filled(table: u64, layout: u64) {
     add(N::Fills, 1);
+    if crate::hookprof::on() {
+        crate::hookprof::add_fast(crate::hookprof::Fast::TableFills, 1);
+    }
     if layout != 0 {
         // SAFETY: the layout the title's fill has just read, title data.
         let [a, b] = unsafe { [((layout + 10) as *const u8).read(), ((layout + 12) as *const u8).read()] };
@@ -103,6 +106,9 @@ pub(crate) fn noted(table: u64) -> Option<u64> {
     let (at, layout) = NOTE.get();
     (at == table && layout != 0).then(|| {
         NOTE.set((0, 0));
+        if crate::hookprof::on() {
+            crate::hookprof::add_fast(crate::hookprof::Fast::TableFillsBound, 1);
+        }
         layout
     })
 }
@@ -571,7 +577,7 @@ pub(crate) fn add(n: N, by: u64) {
         TOTAL[n as usize].fetch_add(by, Relaxed);
         return;
     }
-    if !(cfg!(feature = "diagnostics") || crate::cardzones::times()) {
+    if !(cfg!(feature = "diagnostics") || crate::cardzones::times() || crate::hookprof::on()) {
         return;
     }
     add_slow(n, by);

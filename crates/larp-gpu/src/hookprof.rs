@@ -2,9 +2,9 @@
 //! and of the draw/bind work below them, with `LARP_PROFILE_HOOKS=1`.
 //!
 //! Off: one cached bool per call and nothing else. On: time in nanoseconds and
-//! calls per hook kind, per draw/bind phase, and how often a fast path skipped
-//! resolve work. Each counter sits on its own cache line so recording threads
-//! only share a line when they hit the same kind.
+//! calls per hook kind, per draw/bind phase, and how often fast paths or caches
+//! took a shortcut. Each counter sits on its own cache line so recording
+//! threads only share a line when they hit the same kind.
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -62,7 +62,7 @@ pub(crate) const HOOK_NAMES: [&str; HOOK_COUNT] = [
     "other",
 ];
 
-/// Phases below a draw (or dispatch) bind.
+/// Phases of a draw/dispatch bind.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(usize)]
 pub(crate) enum Phase {
@@ -71,37 +71,102 @@ pub(crate) enum Phase {
     Probe,
     /// `mirror_part` and the quad pipeline pick.
     Prep,
-    /// Bind setup up to the stage loop.
-    BindHead,
-    /// The per-stage loop: tables, promoted views, root views, constants.
+    /// Bind start through descriptor heaps, root signature and pipeline set
+    /// (native host calls included).
+    HeadNative,
+    /// After the pipeline set through the cache/epoch preparation before the
+    /// stage loop.
+    HeadCache,
+    /// The whole per-stage loop of `bind`.
     BindStages,
-    /// After the stage loop: sampler tables, user data, root views/UAVs.
+    /// After the stage loop (sent sync/finish, indirect epoch bump).
     BindTail,
     /// `input_buffers`: vertex/index host copies.
     InputBuffers,
     /// `targets_used`: render target and depth use notes.
     TargetsUsed,
+    /// Inside one stage: checks before its tables (walks, structures, memory).
+    StagePre,
+    /// `table_lists` / `sampler_tables` of one stage.
+    StageTables,
+    /// Promoted stage cache lookup, promoted SRVs/tables/bundles/UAVs/CBVs
+    /// and sampler tables of one stage.
+    StagePromoted,
+    /// Root constants/user data of one stage.
+    StageUserData,
+    /// Root CBV/SRV views of one stage.
+    StageRootViews,
+    /// Root UAV views of one stage.
+    StageRootUavs,
 }
-pub(crate) const PHASE_COUNT: usize = Phase::TargetsUsed as usize + 1;
+pub(crate) const PHASE_COUNT: usize = Phase::StageRootUavs as usize + 1;
 pub(crate) const PHASE_NAMES: [&str; PHASE_COUNT] = [
     "probe",
     "prep",
-    "bind_head",
+    "head_native",
+    "head_cache",
     "bind_stages",
     "bind_tail",
     "input_buffers",
     "targets_used",
+    "stage_pre",
+    "stage_tables",
+    "stage_promoted",
+    "stage_userdata",
+    "stage_rootviews",
+    "stage_rootuavs",
 ];
 
-/// Short-circuits that skipped work (counted only while profiling is on).
+/// Shortcuts, cache outcomes and path counts (counted only while profiling).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(usize)]
 pub(crate) enum Fast {
     /// `set_targets` with the same handles and depth as the ones already set.
     TargetsSame,
+    /// `tablefill::filled` calls (tables the title refilled).
+    TableFills,
+    /// `set_table` binds that consumed a fresh fill note.
+    TableFillsBound,
+    /// `set_table` binds with no fresh fill note.
+    TableRebinds,
+    /// Stage iterations in `bind`.
+    Stages,
+    /// Stage iterations whose plan reads tables through lists.
+    ListsStages,
+    /// Table iterations in `stage_lists`.
+    TablesVisited,
+    /// Tables whose standing list was reused.
+    TablesStood,
+    /// Tables whose standing list had to be (re)built/revalidated.
+    TablesRebuilt,
+    /// Transient table cache (identical refill) hits and misses.
+    TransientHits,
+    TransientMisses,
+    /// Promoted stage cache hits and misses.
+    PromotedHits,
+    PromotedMisses,
+    /// Table-list result memo hits/stores.
+    TableListMemoHits,
+    TableListMemoStores,
 }
-pub(crate) const FAST_COUNT: usize = Fast::TargetsSame as usize + 1;
-pub(crate) const FAST_NAMES: [&str; FAST_COUNT] = ["targets_same"];
+pub(crate) const FAST_COUNT: usize = Fast::TableListMemoStores as usize + 1;
+pub(crate) const FAST_NAMES: [&str; FAST_COUNT] = [
+    "targets_same",
+    "table_fills",
+    "table_fills_bound",
+    "table_rebinds",
+    "stages",
+    "list_stages",
+    "tables_visited",
+    "tables_stood",
+    "tables_rebuilt",
+    "transient_hits",
+    "transient_misses",
+    "promoted_hits",
+    "promoted_misses",
+    "table_list_memo_hits",
+    "table_list_memo_stores",
+];
 
 #[repr(align(64))]
 struct Stat {
@@ -132,7 +197,8 @@ static PHASES: [Stat; PHASE_COUNT] = [const { Stat::new() }; PHASE_COUNT];
 struct FastCount(AtomicU64);
 static FAST: [FastCount; FAST_COUNT] = [const { FastCount(AtomicU64::new(0)) }; FAST_COUNT];
 
-/// Whether list calls and draw phases are timed (`LARP_PROFILE_HOOKS=1`).
+/// Whether list calls, bind phases and path counters are timed
+/// (`LARP_PROFILE_HOOKS=1`).
 pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
@@ -156,10 +222,10 @@ pub(crate) fn add_phase(phase: Phase, ns: u64) {
     PHASES[phase as usize].add(ns);
 }
 
-/// Adds one `fast` short-circuit; callers check [`on`] first.
+/// Adds `n` to a shortcut/cache/path counter; callers check [`on`] first.
 #[inline]
-pub(crate) fn add_fast(fast: Fast) {
-    FAST[fast as usize].0.fetch_add(1, Relaxed);
+pub(crate) fn add_fast(fast: Fast, n: u64) {
+    FAST[fast as usize].0.fetch_add(n, Relaxed);
 }
 
 /// Closes the phase `phase` started at `*since` and restarts the clock there

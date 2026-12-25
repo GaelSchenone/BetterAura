@@ -777,7 +777,9 @@ fn fill(grid: &mut [u64], origin: [i32; 3], instances: &[[u32; 16]], bottoms: &H
 /// Adds to `grid` the instances, moved by `offset`; what came of each. [`threads`] threads take
 /// every so manyth instance each, in grids of their own that are joined after.
 fn fill_at(grid: &mut [u64], origin: [i32; 3], offset: [f32; 3], instances: &[&[u32; 16]], bottoms: &HashMap<u64, Arc<Bottom>>) -> Vec<Placed> {
-    if instances.len() <= FEW {
+    // BetterAura: with one thread (<=12 logical processors) fill the grid in
+    // place: no extra thread and no private 2*grid copy to zero and merge.
+    if instances.len() <= FEW || threads() <= 1 {
         return instances.iter().map(|d| place(grid, origin, offset, d, bottoms)).collect();
     }
     let mut out = vec![Placed::Nothing; instances.len()];

@@ -36,7 +36,45 @@
 | Hitches | 236 (2,8/min) · ≥500 ms: 6 (9,4 s) · `pso` suma 10,3 s, máx. 3,0 s |
 | `rtproxy` | 547 s de CPU en 2454 s = **22,3 % de un núcleo** · `still_ms` 454,5 s (18,5 %) · `moving_ms` 75,5 s (3,1 %) · `moved_ms` 1,0 s |
 
-**Lectura:** el FPS no se va en `prep` (8 ms) sino en los **hooks de traducción de listas** (319 ms/frame repartidos entre los hilos de grabación) y, en segundo lugar, en `rtproxy` (0,22 núcleo, 83 % relleno estático `still_ms`). Aun con overhead cero de AURA, el título solo deja ~18–20 fps: el objetivo es acercarnos al techo real, no prometer 30 mágicos. Sin embargo, recortar el costo por llamada es la palanca principal que queda.
+### Medición lab3 (55,5 min, 134 muestras de juego)
+
+| Métrica | lab2 | lab3 |
+|---|---|---|
+| FPS host p50 / p95 / p99 | 16,0 / 22,5 / 23,8 | **15,3 / 23,2 / 25,2** |
+| `prep` medio | 8,0 ms | 8,4 ms |
+| GPU | 0,03 ms | 0,01 ms |
+| `draws`/frame | 4372 | 4535 |
+| `hooks` (`with_state`) | 319,1 ms/frame · 141.916 llamadas | 301,9 ms/frame · 143.723 llamadas |
+| `rtproxy` | 22,3 % de 1 núcleo | 15,6 % (`still` 10,8 %) |
+| Hitches ≥500 ms | 6 (9,4 s) | 3 (6,3 s) |
+| Presión de streaming | 0 | 0 |
+
+**Desglose por tipo (lab3, media por frame de juego):**
+
+| Tipo | ms/frame | llamadas/frame | µs/llamada |
+|---|---|---|---|
+| `dispatch` (incluye DispatchMesh) | 213,9 | 9.844 | 21,7 |
+| `reset` | 28,3 | 1.023 | 27,7 |
+| `draw` | 22,6 | 1.151 | 19,6 |
+| `draw_indexed` | 14,1 | 700 | 20,2 |
+| `table` | 11,0 | 62.029 | 0,18 |
+| `constants` | 3,0 | 26.944 | 0,11 |
+| `targets` | 2,8 | 568 | 4,9 |
+| `pipeline` | 1,8 | 17.217 | 0,10 |
+| `other` (DLSS/FSR) | 1,5 | 4,9 | 296,8 |
+| `srv` | 1,4 | 18.270 | 0,08 |
+| resto | ~1,5 | ~4.000 | <0,6 |
+
+**Fases (lab3):** `bind_stages` **552,1 ms/frame** en 34.377 binds (~16 µs/bind) · `bind_head` 122,6 ms (~3,6 µs/bind) · `probe` 34,2 ms (solo draws directos, incluye prepare) · `prep` 5,2 ms · `input_buffers` 2,9 ms · `targets_used` 3,1 ms · `bind_tail` 6,1 ms.
+
+**Lectura:**
+- El costo está en **`State::bind`**, casi todo en el bucle por etapa (`bind_stages`), no en los setters de estado ni en `prep`. `dispatch` y `draw` directos pagan ~20 µs por bind.
+- Hay ~34,4 mil binds/frame pero sólo ~11,7 mil hooks de draw/dispatch: **~20 mil binds/frame vienen de `ExecuteIndirect`** (el fps line sólo contaba los indirect *descartados*). El título graba decenas de miles de indirect draws/dispatches por frame; cada uno pasa por `execute_indirect → prepare_with/bind` fuera de `with_state`.
+- `targets_same` sólo acertó 43 veces/frame (7,5 % de los `targets`), así que el fast path de lab3 es correcto pero chico.
+- `rtproxy` sigue siendo CPU evitable (15,6 % de un núcleo, 90 % del costo en el relleno `still`).
+- Las fases miden tiempo de pared por hilo, inflado por contención (8 hilos lógicos, 6 hilos de grabación + resto); sirven para repartir el costo, no como CPU pura.
+
+**Lectura lab2:** el FPS no se va en `prep` sino en los hooks/bind (319 ms/frame repartidos) y en segundo lugar en `rtproxy`. Aun con overhead cero de AURA, el título solo deja ~18–20 fps: el objetivo es acercarnos al techo real, no prometer 30 mágicos.
 
 ### Protocolo de prueba (laboratorios)
 1. Cada build nuevo va a su propia carpeta `BetterAura-labN\BetterAura`, copiando saves y `game-dir.txt` del laboratorio anterior, sin `cache-betteraura\pipelines` (el manifiesto liga el hash del exe; copiarlo dispara ~83k pipelines a compilar) y conservando `dstorage`/`shaders`.
@@ -47,14 +85,16 @@
 
 ## 2. Fases
 
-### Fase 1A — Hot path de traducción/submission (en curso: lab3)
-**Datos:** 141.916 llamadas/frame a `with_state` cuestan 319 ms/frame (2,25 µs/llamada). Todavía no se sabe qué tipos de llamada se llevan esos ms.
-- **lab3 (construida):**
-  - `hookprof.rs` + `list.rs`: tiempo y llamadas por tipo de hook (`draw`, `draw_indexed`, `srv`, `uav`, `view`, `constants`, `table`, `targets`, `vertex`, `dispatch`, …).
-  - `draw.rs`: fases dentro del draw/bind (`probe`, `prep`, `bind_head`, `bind_stages`, `bind_tail`, `input_buffers`, `targets_used`).
-  - Fast path real: `State::set_targets` con los mismos handles y depth ya resueltos no vuelve a leer descriptores ni a copiar el estado (se cuenta como `targets_same`).
-- **Siguiente (lab4):** atacar el tipo/fase que lidere el desglose de lab3 (p. ej. `bind_stages`, `srv`, `constants`, `table`): recortar trabajo por llamada, evitar locks/copias/búsquedas repetidas, fast paths para estado idéntico con contadores, y A/B.
-- **Aceptación:** bajar de forma clara los ms/frame de hooks (costo por llamada) sin cambios visuales; hitches y p50 mejores. El A/B final se valida con `profile_hooks=off`.
+### Fase 1A — Hot path de traducción/submission (en curso: lab4)
+**Datos (lab3):** el costo está en `bind_stages` (~16 µs/bind × 34,4 mil binds/frame); ~20 mil binds/frame son `ExecuteIndirect`, fuera de `with_state`. Los setters de estado son baratos (µs/call 0,1–0,2).
+- **lab3 (medida):** desglose por tipo de hook y fases del draw/bind; fast path `set_targets` (acertó 43/frame: chico).
+- **lab4 (en construcción):**
+  - subfases dentro de `bind`: `head_native` / `head_cache`, y por etapa `stage_pre`, `stage_tables`, `stage_promoted`, `stage_userdata`, `stage_rootviews`, `stage_rootuavs`;
+  - contadores de camino: fills, binds con fill nuevo vs rebind, etapas, tablas visitadas/paradas/reconstruidas, aciertos/fallos de caché de tablas transitorias y de etapa promovida; reporte `tablefill` en el log;
+  - **optimización real:** memo del resultado `stage_lists` cuando todas las tablas de la etapa están paradas en su lugar (mismos roots/described/writes/epochs/counts → mismo view y offsets, sin recorrer tablas);
+  - `rtproxy`: con 1 hilo (`threads()<=1`) `fill_at` llena directo en la rejilla, sin crear hilo extra ni rejilla privada de 256 KB.
+- **Siguiente (lab5):** atacar la subfase líder de lab4 (tablas, promovidos, root views o user data): recortar el trabajo por bind de los `ExecuteIndirect` y dispatches; fast paths con contadores; A/B.
+- **Aceptación:** bajar de forma clara los ms/frame de `bind_stages` y el FPS p50 en juego real; sin cambios visuales; el A/B final se valida con `profile_hooks=off`.
 
 ### Fase 1B — Pipelines e hitches (`pso_wait`)
 - Precalentar pipelines en menú/carga antes de entrar al mundo.
