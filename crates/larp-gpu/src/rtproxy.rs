@@ -234,6 +234,14 @@ pub(crate) fn released(from: u64, to: u64) {
 
 /// The title's camera matrix for the frame (rows right, up, back, position), from the thread
 /// that records its upscaler dispatch.
+/// BetterAura: the camera's axes in the world as the title gives them: right, up and back (rows
+/// 0-2 of its camera matrix; view z away from the eye is -back).
+pub(crate) fn camera_axes() -> Option<([f32; 3], [f32; 3], [f32; 3])> {
+    let camera = *CAMERA.lock().ok()?;
+    let m = camera?;
+    Some(([m[0][0], m[0][1], m[0][2]], [m[1][0], m[1][1], m[1][2]], [m[2][0], m[2][1], m[2][2]]))
+}
+
 pub(crate) fn note_camera(matrix: [[f32; 4]; 4]) {
     *CAMERA.lock().unwrap_or_else(|e| e.into_inner()) = Some(matrix);
     shift_to([matrix[3][0], matrix[3][1], matrix[3][2]]);

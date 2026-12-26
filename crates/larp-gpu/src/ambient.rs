@@ -749,6 +749,53 @@ fn floor() -> f32 {
     *SET.get_or_init(|| env_floor(std::env::var("LARP_AMBIENT_FLOOR").ok().as_deref()))
 }
 
+/// BetterAura: the voxel visibility pass's tuning: how far the sky rays reach, the radius of
+/// contact occlusion, its strength, and the share of the hit (bounced) light:
+/// `LARP_AMBIENT_SKY_REACH`, `_AO_REACH`, `_AO_STRENGTH`, `_BOUNCE`.
+fn vis_tuning() -> [f32; 4] {
+    static SET: OnceLock<[f32; 4]> = OnceLock::new();
+    *SET.get_or_init(|| {
+        let get = |name: &str, default: f32, least: f32, most: f32| {
+            std::env::var(name).ok().and_then(|v| v.trim().parse::<f32>().ok()).filter(|v| v.is_finite()).unwrap_or(default).clamp(least, most)
+        };
+        [
+            get("LARP_AMBIENT_SKY_REACH", 10.0, 2.0, 24.0),
+            get("LARP_AMBIENT_AO_REACH", 2.0, 0.25, 6.0),
+            get("LARP_AMBIENT_AO_STRENGTH", 0.65, 0.0, 1.0),
+            get("LARP_AMBIENT_BOUNCE", 0.35, 0.0, 1.0),
+        ]
+    })
+}
+
+/// BetterAura: the root words from [`CAM_AT`] on: the camera's axes in the world, the voxel
+/// visibility pass's tuning, and whether it is on (`voxels_ready`).
+fn camera_words() -> [u32; 16] {
+    let mut words = [0u32; 16];
+    let [sky_reach, ao_reach, ao_strength, bounce] = vis_tuning();
+    let axes = crate::rtproxy::camera_axes();
+    let ready = axes.is_some()
+        && larp_shader::soft_rt_miss()
+        && larp_shader::soft_rt_voxels()
+        && crate::rtproxy::voxels_address().is_some();
+    if let Some((right, up, back)) = axes {
+        for (k, v) in right.into_iter().enumerate() {
+            words[k] = v.to_bits();
+        }
+        for (k, v) in up.into_iter().enumerate() {
+            words[3 + k] = v.to_bits();
+        }
+        for (k, v) in back.into_iter().enumerate() {
+            words[6 + k] = v.to_bits();
+        }
+    }
+    words[9] = sky_reach.to_bits();
+    words[10] = ao_reach.to_bits();
+    words[11] = ao_strength.to_bits();
+    words[12] = bounce.to_bits();
+    words[13] = u32::from(ready);
+    words
+}
+
 fn env_floor(set: Option<&str>) -> f32 {
     set.and_then(|v| v.trim().parse::<f32>().ok()).filter(|v| v.is_finite() && *v >= 0.0).unwrap_or(0.03)
 }
@@ -1041,6 +1088,12 @@ cbuffer Set : register(b0) {
     // (0: `lowest` as it stands), the pre-exposure it was judged at, bit 0 whether `exposed` is there,
     // and the number of this pass, for the log
     float inside; float reference; uint units; float serial;
+    // BetterAura: the camera's axes in the world (the title's rows: right, up and back, view z
+    // away from the eye being -back) and the voxel visibility pass's reach and gains.
+    float cam_rx; float cam_ry; float cam_rz; float cam_ux;
+    float cam_uy; float cam_uz; float cam_bx; float cam_by;
+    float cam_bz; float sky_reach; float ao_reach; float ao_strength;
+    float bounce_share; uint voxels_ready; float vis_pad0; float vis_pad1;
 };
 Texture2D<float> depth : register(t0);
 // One over the title's pre-exposure and the pre-exposure: what its program just before this one made the
@@ -1077,6 +1130,9 @@ ByteAddressBuffer exposed : register(t1);
 #define UNITS_OF (OUTDOORS + 10)
 // the same two numbers as the final pass is given them.
 #define FINAL (OUTDOORS + 11)
+// BetterAura: the per-point sky visibility, occlusion and bounce the voxel pass writes
+// (`visibility`), read by `raise`: one float4 a point, 160 x 90.
+#define VIS (OUTDOORS + 12)
 RWStructuredBuffer<float4> cells : register(u1);
 // Three a point: red, green and blue, each a mean and a direction.
 RWStructuredBuffer<float4> points : register(u2);
@@ -1469,6 +1525,82 @@ void gather(uint3 at : SV_DispatchThreadID) {
 }
 #endif
 
+#ifdef VISIBILITY
+// BetterAura: the host's voxel grid (`rtproxy` publishes it at t<SLOT_VOXELS>; the header's
+// dwords 0-2 are the camera's shift since the grid was made, dword 3 its valid flag; from byte 32
+// one bit a cell, 128 x 128 x 64 cells of 0.5 m).
+ByteAddressBuffer vox : register(t2);
+// Per point of the 160 x 90 grid: the share of the hemisphere that reaches the sky, the
+// occlusion factor (1 open, less down in corners), and the share of rays that meet a surface
+// (what sends its own sky light back to the point), in a float4 whose w says it was written.
+[numthreads(8, 8, 1)]
+void visibility(uint3 at : SV_DispatchThreadID) {
+    if (at.x >= PX || at.y >= PY || voxels_ready == 0u) return;
+    float4 result = float4(1.0, 1.0, 0.0, 1.0);
+    uint w0 = vox.Load(0), w1 = vox.Load(4), w2 = vox.Load(8), w3 = vox.Load(12);
+    if (w3 != 0u) {
+        float2 size = float2(width, height);
+        int2 p = clamp(int2((float2(at.xy) + 0.5) * size / float2(PX, PY)), int2(0, 0), int2(size) - 1);
+        float3 c = seen(p, size);
+        if (c.z < 999.0 && c.z < 150.0) {
+            float3 l = seen(p + int2(-1, 0), size), r = seen(p + int2(1, 0), size);
+            float3 u = seen(p + int2(0, -1), size), d = seen(p + int2(0, 1), size);
+            float3 dx = abs(l.z - c.z) < abs(r.z - c.z) ? c - l : r - c;
+            float3 dy = abs(u.z - c.z) < abs(d.z - c.z) ? c - u : d - c;
+            float3 n = normalize(cross(dy, dx) + float3(0, 0, -1e-9));
+            if (dot(n, c) > 0.0) n = -n;
+            float3 shift = float3(asfloat(w0), asfloat(w1), asfloat(w2));
+            float3 right = float3(cam_rx, cam_ry, cam_rz);
+            float3 up = float3(cam_ux, cam_uy, cam_uz);
+            float3 fwd = -float3(cam_bx, cam_by, cam_bz);
+            float3 rel = right * c.x + up * c.y + fwd * c.z;
+            float3 nw = normalize(right * n.x + up * n.y + fwd * n.z);
+            float3 t = normalize(cross(n, abs(n.z) < 0.9 ? float3(0, 0, 1) : float3(1, 0, 0)));
+            float3 b = cross(n, t);
+            float rot = frac(52.9829189 * frac(dot(float2(at.xy), float2(0.06711056, 0.00583715)))) * 6.2831853;
+            float reach = max(sky_reach, 1.0);
+            float ao_r = max(ao_reach, 0.25);
+            // The grid's cell of the offset origin: 0.4 m off the surface along its normal.
+            float3 origin = (rel + nw * 0.4 + shift) * 2.0 + float3(64.0, 64.0, 32.0);
+            const int N = 16;
+            float vsky = 0.0, vao = 0.0, vbounce = 0.0;
+            for (int i = 0; i < N; i++) {
+                float a = 6.2831853 * (float(i) + 0.5) / float(N) + rot;
+                float z = sqrt((float(i) + 0.5) / float(N));
+                float rr = sqrt(max(1.0 - z * z, 0.0));
+                float3 dir = t * (rr * cos(a)) + b * (rr * sin(a)) + n * z;
+                float3 dw = right * dir.x + up * dir.y + fwd * dir.z;
+                // First test 0.6 m along the ray, then every 0.25 m (0.5 in cell units).
+                float3 pos = origin + dw * 1.2;
+                float3 step = dw * 0.5;
+                bool hit = false;
+                float hitd = 0.0;
+                for (int s = 0; s < 40; s++) {
+                    float dist = 0.6 + 0.25 * float(s);
+                    if (dist > reach) break;
+                    int3 q = int3(floor(pos));
+                    if (q.x < 0 || q.y < 0 || q.z < 0 || q.x >= 128 || q.y >= 128 || q.z >= 64) break;
+                    uint idx = (uint(q.z) * 128u + uint(q.y)) * 128u + uint(q.x);
+                    uint bits = vox.Load(32u + (idx >> 5) * 4u);
+                    if (((bits >> (idx & 31u)) & 1u) != 0u) { hit = true; hitd = dist; break; }
+                    pos += step;
+                }
+                if (!hit) vsky += 1.0;
+                else {
+                    if (hitd < ao_r) vao += 1.0 - hitd / ao_r;
+                    vbounce += min(1.0, hitd / max(ao_r * 1.5, 0.5));
+                }
+            }
+            vsky /= float(N);
+            vao = 1.0 - ao_strength * (vao / float(N));
+            vbounce /= float(N);
+            result = float4(saturate(vsky), saturate(vao), saturate(vbounce), 1.0);
+        }
+    }
+    cells[VIS + at.y * PX + at.x] = result;
+}
+#endif
+
 #ifdef AIR
 RWTexture3D<float3> scattered : register(u0);
 // No more than a multiple of the light around: of the room as the last
@@ -1729,6 +1861,7 @@ void raise(uint3 at : SV_DispatchThreadID) {
     // With none of its own surface among the four, the place's mean: beside a figure the ground
     // took the figure's points, and the figure the ground's.
     float sum = EDGE > 0.0 ? 1e-3 : 0.0;
+    float vsky = 0.0, vao = 0.0, vbounce = 0.0;
     float4 sr = float4(0, 0, 0, cells[CELLS].r) * sum, sg = float4(0, 0, 0, cells[CELLS].g) * sum, sb = float4(0, 0, 0, cells[CELLS].b) * sum;
     for (int k = 0; k < 4; k++) {
         int2 q = clamp(g0 + int2(k & 1, k >> 1), int2(0, 0), int2(PX, PY) - 1);
@@ -1738,6 +1871,12 @@ void raise(uint3 at : SV_DispatchThreadID) {
         float rel = (EDGE > 0.0 ? abs(dot(there - c, n)) : abs(there.z - c.z)) / c.z;
         float w = (b.x * b.y + 1e-3) / (0.02 + rel);
         if (EDGE > 0.0) w *= saturate(1.0 - 2.0 * EDGE * rel);
+        // BetterAura: the voxel pass's visibility at the same places (neutral if it did not run).
+        float4 vis = cells[VIS + q.y * PX + q.x];
+        float written = vis.w > 0.5 ? 1.0 : 0.0;
+        vsky += w * lerp(1.0, vis.x, written);
+        vao += w * lerp(1.0, vis.y, written);
+        vbounce += w * lerp(0.0, vis.z, written);
         uint at0 = (q.y * PX + q.x) * 3;
         sr += w * points[at0];
         sg += w * points[at0 + 1];
@@ -1748,14 +1887,23 @@ void raise(uint3 at : SV_DispatchThreadID) {
     found = all + 1.2 * float3(dot(sr.xyz, n), dot(sg.xyz, n), dot(sb.xyz, n)) / sum;
     found = clamp(found, 0.2 * all, 2.5 * all);
     found = lerp(found, cells[CELLS].rgb, hold_by) * level * open;
+    float ao = 1.0, sky_here = 1.0, bounce_here = 0.0;
+    if (voxels_ready != 0u && sum > 0.0) {
+        ao = vao / sum;
+        sky_here = vsky / sum;
+        bounce_here = vbounce / sum;
+        // BetterAura: the screen estimate is indirect light: occluded where the geometry closes in.
+        found *= ao;
+    }
     // What is off screen still lights: the sky in a street's shade, a little in a dark room.
-    float3 street = cells[OUTDOORS].rgb * sky_share;
+    float3 street = cells[OUTDOORS].rgb * sky_share * ao;
     if (by_room > 0.0) street *= min(1.0, max(by_room * dot(cells[CELLS].rgb, LUMA), ROOM_LEAST) / max(dot(street, LUMA), 1e-9));
     // BetterAura: the sky's own light, remembered in `mean` (`cells[RULE].yzw`), scaled by how open
-    // the place is (`sky_share`), so a shade with nothing lit in view still has light.
-    float3 sky_fill = cells[RULE].yzw * sky_share * level;
+    // the place is (`sky_share`) and by the point's own view of the sky and nearby surfaces
+    // (`sky_here`, `bounce_here` from the voxel grid), so shade and rooms take shape.
+    float3 sky_fill = cells[RULE].yzw * sky_share * level * (sky_here + bounce_share * bounce_here);
     if (bad(sky_fill)) sky_fill = 0.0;
-    found = max(found, max(max(street, sky_fill), least_here) * open);
+    found = max(found, max(max(street, sky_fill), least_here * ao) * open);
     found = bad(found) ? 0.0 : max(found, 0.0);
     float3 was = unpack(light[p]);
     was = bad(was) ? 0.0 : max(was, 0.0);
@@ -1810,7 +1958,7 @@ void raise(uint3 at : SV_DispatchThreadID) {
 
 /// The passes' root constants (the `Set` cbuffer of [`SOURCE`]), and the
 /// places in them of the band's top and floor (`most`, `least`).
-const WORDS: usize = 38;
+const WORDS: usize = 54;
 const MOST: usize = 9;
 const LEAST: usize = 13;
 const SKY_SHARE: usize = 14;
@@ -1820,12 +1968,16 @@ const STREET_AT: usize = 24;
 const LOOK_AT: usize = 32;
 /// `inside`, `reference`, `units` and `serial`.
 const UNITS_AT: usize = 34;
+/// BetterAura: the camera's axes and the voxel visibility pass's tuning (`cam_rx` .. `vis_pad1`).
+const CAM_AT: usize = 38;
 
 /// Bytes of the cells' buffer and of the points'.
 const CELLS: u64 = 64 * 36;
 // The last eight: `HELD`, `STATS`, `SPOILT`, `STREET`, `SKY`, `WATCH`, `OWN` and `RULE` in the shaders.
-const CELL_BYTES: u64 = (2 * CELLS + 1 + 25 * CELLS + 1 + KEPT) * 16;
+const CELL_BYTES: u64 = (2 * CELLS + 1 + 25 * CELLS + 1 + KEPT) * 16 + VIS_BYTES;
 const KEPT: u64 = 11;
+/// BetterAura: the voxel visibility per point (`VIS` in the shaders, after `FINAL`).
+const VIS_BYTES: u64 = 160 * 90 * 16;
 // Includes the readiness element at POINTS_READY in the shaders.
 const POINT_BYTES: u64 = (160 * 90 * 3 + 1) * 16;
 
@@ -1847,6 +1999,8 @@ struct Pass {
     keep: ID3D12PipelineState,
     mean: ID3D12PipelineState,
     place: ID3D12PipelineState,
+    /// BetterAura: the voxel grid's sky visibility, occlusion and bounce per point.
+    visibility: ID3D12PipelineState,
     gather: ID3D12PipelineState,
     raise: ID3D12PipelineState,
     air: ID3D12PipelineState,
@@ -1896,6 +2050,8 @@ fn make_root(device: &ID3D12Device) -> windows::core::Result<ID3D12RootSignature
         root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_UAV, 1),
         root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_UAV, 2),
         root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_SRV, 1),
+        // BetterAura: t2, the published voxel grid (the visibility pass reads it).
+        root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_SRV, 2),
     ])
 }
 
@@ -1920,6 +2076,7 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
     let keep = pipeline("KEEP", s!("keep"))?;
     let mean = pipeline("KEEP", s!("mean"))?;
     let place = pipeline("PLACE", s!("place"))?;
+    let visibility = pipeline("VISIBILITY", s!("visibility"))?;
     let gather = pipeline("GATHER", s!("gather"))?;
     let raise = pipeline("RAISE", s!("raise"))?;
     let air = pipeline(if air_room_asked() { "AIR\n#define AIR_ROOM" } else { "AIR" }, s!("clear_air"))?;
@@ -1940,6 +2097,7 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
         keep,
         mean,
         place,
+        visibility,
         gather,
         raise,
         air,
@@ -2383,6 +2541,7 @@ fn bound_pass(list: &HostList, pass: &Pass, pso: &ID3D12PipelineState, views: &V
         l.SetComputeRootUnorderedAccessView(3, pass.cells.GetGPUVirtualAddress());
         l.SetComputeRootUnorderedAccessView(4, pass.points.GetGPUVirtualAddress());
         l.SetComputeRootShaderResourceView(5, pass.points.GetGPUVirtualAddress());
+        l.SetComputeRootShaderResourceView(6, pass.cells.GetGPUVirtualAddress());
         l.SetPipelineState(pso);
         l.Dispatch(views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
         uav_barrier(l);
@@ -2600,6 +2759,7 @@ pub(crate) mod exposure {
             l.SetComputeRootUnorderedAccessView(3, pass.cells.GetGPUVirtualAddress());
             l.SetComputeRootUnorderedAccessView(4, pass.points.GetGPUVirtualAddress());
             l.SetComputeRootShaderResourceView(5, gpu);
+            l.SetComputeRootShaderResourceView(6, pass.cells.GetGPUVirtualAddress());
             l.SetPipelineState(note);
             l.Dispatch(1, 1, 1);
             uav_barrier(l);
@@ -3068,6 +3228,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     }
     words[12] = u32::from(chroma_scrub()) | u32::from(covered(outdoors)) << 1;
     words[LEAST] = least.to_bits();
+    words[CAM_AT..].copy_from_slice(&camera_words());
     if role == Role::Resolve {
         RENDERED.store(u64::from(views.depth_size[0]) << 32 | u64::from(views.depth_size[1]), AtomicOrdering::Relaxed);
     }
@@ -3085,6 +3246,8 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
         l.SetComputeRootUnorderedAccessView(4, pass.points.GetGPUVirtualAddress());
         // (Read where `units` says so alone; some buffer all the same.)
         l.SetComputeRootShaderResourceView(5, views.exposed.unwrap_or(pass.points.GetGPUVirtualAddress()));
+        // BetterAura: the published voxel grid for `visibility` (cells as a safe stand-in if none).
+        l.SetComputeRootShaderResourceView(6, crate::rtproxy::voxels_address().unwrap_or_else(|| pass.cells.GetGPUVirtualAddress()));
         let run = |pso: &ID3D12PipelineState, x, y, z| {
             l.SetPipelineState(pso);
             l.Dispatch(x, y, z);
@@ -3103,6 +3266,9 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
             Role::Resolve => {
                 if constant == 0.0 {
                     run(&pass.place, 8, 9, 1);
+                    if words[CAM_AT + 13] != 0 {
+                        run(&pass.visibility, 20, 12, 1);
+                    }
                     run(&pass.gather, 20, 45, 1);
                 }
                 if level > 0.0 || constant > 0.0 {
@@ -3318,6 +3484,7 @@ mod on_a_card {
                 l.SetComputeRootUnorderedAccessView(3, self.pass.cells.GetGPUVirtualAddress());
                 l.SetComputeRootUnorderedAccessView(4, self.pass.points.GetGPUVirtualAddress());
                 l.SetComputeRootShaderResourceView(5, self.pass.points.GetGPUVirtualAddress());
+                l.SetComputeRootShaderResourceView(6, self.pass.cells.GetGPUVirtualAddress());
                 // The places before the mean, as in the title from its second frame on.
                 for (n, (pso, x, y)) in [(&self.pass.place, 8, 9), (&self.pass.keep, 8, 9), (&self.pass.mean, 1, 1), (&self.pass.gather, 20, 45)].into_iter().enumerate() {
                     if n > 0 {
@@ -3460,6 +3627,7 @@ mod on_a_card {
                 l.CopyBufferRegion(&place, 0, &from, 0, 8);
                 l.ResourceBarrier(&[moved(&place, dest, read)]);
                 l.SetComputeRootShaderResourceView(5, place.GetGPUVirtualAddress());
+                l.SetComputeRootShaderResourceView(6, self.pass.cells.GetGPUVirtualAddress());
                 l.SetPipelineState(&self.pass.raise);
                 l.Dispatch(W as u32 / 8, H as u32 / 8, 1);
                 uav_barrier(l);
@@ -4344,7 +4512,14 @@ mod tests {
         assert_eq!(names[HOLD_BY..STREET_AT], ["hold_by", "rim", "mode", "fresh", "rise", "sink_by", "tint", "slack"]);
         assert_eq!(names[STREET_AT..LOOK_AT], ["back", "top", "up", "down", "leap", "seconds", "sky_cap", "open_sky"]);
         assert_eq!(names[LOOK_AT..UNITS_AT], ["crease", "by_room"]);
-        assert_eq!(names[UNITS_AT..], ["inside", "reference", "units", "serial"]);
+        assert_eq!(names[UNITS_AT..CAM_AT], ["inside", "reference", "units", "serial"]);
+        assert_eq!(
+            names[CAM_AT..],
+            [
+                "cam_rx", "cam_ry", "cam_rz", "cam_ux", "cam_uy", "cam_uz", "cam_bx", "cam_by", "cam_bz",
+                "sky_reach", "ao_reach", "ao_strength", "bounce_share", "voxels_ready", "vis_pad0", "vis_pad1",
+            ]
+        );
         // The numbers after the outdoors' that the read-back copies, in its order.
         for (n, name) in ["HELD", "STATS", "SPOILT", "STREET", "SKY", "WATCH", "OWN", "RULE", "UNITS", "UNITS_OF", "FINAL"].iter().enumerate() {
             assert!(SOURCE.contains(&format!("#define {name} (OUTDOORS + {})", n + 1)), "{name}");
