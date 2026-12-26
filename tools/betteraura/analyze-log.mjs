@@ -95,6 +95,7 @@ for (const file of files) {
         ts, grids: field(s, 'grids'), msGrid: field(s, 'ms_a_grid'), bottoms: field(s, 'bottoms_made'),
         msBottom: field(s, 'ms_a_bottom'), stillMs: field(s, 'still_ms'), movingMs: field(s, 'moving_ms'),
         movedMs: field(s, 'moved_ms'), reused: field(s, 'still_reused'), cells: field(s, 'cells_filled'),
+        shiftCells: field(s, 'still_shift_cells'), ghostCells: field(s, 'still_ghost_cells'),
       });
     } else if (line.includes('streaming pressure:')) {
       pressure++;
@@ -188,7 +189,7 @@ for (const file of files) {
     console.log(`rtproxy (${f2(interval)} s cubiertos por reportes, ${reports.length} reportes):`);
     console.log(`  CPU estimada: fills=${f1(fillSec)} s (${share(fillSec)} de 1 nucleo) | bottoms=${f1(bottomSec)} s (${share(bottomSec)}) | suma=${f1(fillSec + bottomSec)} s (${share(fillSec + bottomSec)})`);
     if (stillSec || movingSec || movedSec) {
-      console.log(`  desglose Layers::top: still=${f1(stillSec)} s (${share(stillSec)}) moving=${f1(movingSec)} s (${share(movingSec)}) moved=${f1(movedSec)} s (${share(movedSec)})` + (reused ? ` | still reusada=${reused}` : ''));
+      console.log(`  desglose Layers::top: still=${f1(stillSec)} s (${share(stillSec)}) moving=${f1(movingSec)} s (${share(movingSec)}) moved=${f1(movedSec)} s (${share(movedSec)})` + (reused ? ` | still reusada=${reused} (franjas ${f2(sum('shiftCells') / 1e6)}M celdas, fantasmas ${f2(sum('ghostCells') / 1e6)}M)` : ''));
     }
     const gridSamples = reports.filter((r) => r.grids);
     if (gridSamples.length) {

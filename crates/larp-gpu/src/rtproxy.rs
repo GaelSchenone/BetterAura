@@ -146,7 +146,7 @@ static TX: OnceLock<Option<SyncSender<Msg>>> = OnceLock::new();
 static CAMERA: Mutex<Option<[[f32; 4]; 4]>> = Mutex::new(None);
 
 /// Counts for the log line ([`report`]).
-static C: [AtomicU64; 27] = [const { AtomicU64::new(0) }; 27];
+static C: [AtomicU64; 29] = [const { AtomicU64::new(0) }; 29];
 const C_BOTTOMS: usize = 0;
 const C_TRIANGLES: usize = 1;
 const C_TRIS_KEPT: usize = 2;
@@ -181,6 +181,9 @@ const C_STILL_US: usize = 24;
 const C_MOVING_US: usize = 25;
 /// Still grids reused by shifting the old one instead of making it anew (BetterAura).
 const C_STILL_REUSED: usize = 26;
+/// Grid cells refilled in reused still grids: new strips and ghost boxes (BetterAura).
+const C_STILL_SHIFT_CELLS: usize = 27;
+const C_STILL_GHOST_CELLS: usize = 28;
 
 fn sender() -> Option<&'static SyncSender<Msg>> {
     TX.get_or_init(|| {
@@ -768,7 +771,11 @@ impl Layers {
                         })
                         .collect();
                     let cells: i64 = boxes.iter().map(|c| (0..3).map(|k| (c.hi[k] - c.lo[k]) as i64).product::<i64>()).sum();
-                    if cells <= (NX * NY * NZ) as i64 / 2 {
+                    let total = (NX * NY * NZ) as i64;
+                    let strips = total - (0..3).map(|k| (dims[k] - d[k].unsigned_abs() as i32) as i64).product::<i64>();
+                    // Only worth it when the cells to rasterise again are a small part of the grid;
+                    // a big jump or many ghosts is cheaper as one whole rebuild (BetterAura).
+                    if strips + cells <= total / 4 {
                         // BetterAura: the still grid is kept, moved by whole cells to the new
                         // anchor; only the new strips and those little boxes are rasterised.
                         shifted(&self.still, d, &mut self.scratch);
@@ -785,6 +792,8 @@ impl Layers {
                         }
                         reused = Some((d, boxes));
                         C[C_STILL_REUSED].fetch_add(1, Relaxed);
+                        C[C_STILL_SHIFT_CELLS].fetch_add(strips as u64, Relaxed);
+                        C[C_STILL_GHOST_CELLS].fetch_add(cells as u64, Relaxed);
                     }
                 }
             }
@@ -1471,6 +1480,8 @@ pub(crate) fn report() {
         instances_without_cells = now(C_MISSING),
         still_grids = take(C_STILLS),
         still_reused = take(C_STILL_REUSED),
+        still_shift_cells = take(C_STILL_SHIFT_CELLS),
+        still_ghost_cells = take(C_STILL_GHOST_CELLS),
         still_added = take(C_ADDED),
         moving_placed = take(C_MOVING),
         found_again = format_args!("{}%", take(C_FOUND) * 100 / take(C_LOOKED).max(1)),
