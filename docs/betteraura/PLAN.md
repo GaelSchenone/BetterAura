@@ -161,7 +161,11 @@ Corridas hechas por mí sobre `BetterAura-lab6` (mismo guardado del puente; el a
 
 **lab8 (en construcción):**
 - **Optimización real:** memo de resolución de **root SRV** por `(compute, slot)` en `State`: si dirección, tamaño, bias, lista, época de refresh, frame y `buffer_seq` no cambiaron, devuelve la misma GPU VA sin `memo.find_ref`, `refresh_root_srv` (`defer_exact` con lock+hash) ni `gpu()/offset()`; llama `used_again()` sobre el shadow guardado para conservar el efecto de `find_ref`. Objetivo: `root_srv` 50,7 ms/frame.
-- Contadores `root_srv_memo_hits` / `root_srv_memo_misses` para medir cuánto acierta.
+**lab8 medido (35 muestras, 5.688 draws/frame — escena pesada):** p50 12,6 · media 13,0; `table_stand` 245,1 (`table_list_entry` 105,9 ms en 205.544 llamadas = 0,515 µs), `promoted_table_srv` 84,8 + `promoted_bundle` 86,8 ms con 523.476 llamadas, `root_srv` 58,6 ms, `promoted_cbv` 44,6. **`root_srv_memo_hits` 594 vs `misses` 23.501 (2,5 %): el memo de root SRV casi nunca acierta** (cada bind/lista resuelve sus root SRV con contexto distinto) → se elimina en lab9.
+
+**lab9 (en construcción):**
+- Se **quita el memo de root SRV** (código, campo y contadores) por no aportar; se mantiene `LARP_CBV_SCRATCH_REUSE` on por defecto y el resto de lo ganado.
+- Build de consolidación; la corrida de control se hará con `profile_hooks=off` y se probará `subrender_workers=5` (5 hilos de grabación, sin el hilo extra de AURA) contra `auto` (6) para ver si conviene en 4C/8T.
 
 ### Protocolo de prueba (laboratorios)
 1. Cada build nuevo va a su propia carpeta `BetterAura-labN\BetterAura`, copiando saves y `game-dir.txt` del laboratorio anterior, sin `cache-betteraura\pipelines` (el manifiesto liga el hash del exe; copiarlo dispara ~83k pipelines a compilar) y conservando `dstorage`/`shaders`.

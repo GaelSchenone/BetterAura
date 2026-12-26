@@ -206,11 +206,8 @@ pub(crate) enum Fast {
     ProbeQuick,
     ProbeFast,
     ProbeSlow,
-    /// Root SRV resolution memo hits and misses.
-    RootSrvMemoHits,
-    RootSrvMemoMisses,
 }
-pub(crate) const FAST_COUNT: usize = Fast::RootSrvMemoMisses as usize + 1;
+pub(crate) const FAST_COUNT: usize = Fast::ProbeSlow as usize + 1;
 pub(crate) const FAST_NAMES: [&str; FAST_COUNT] = [
     "targets_same",
     "table_fills",
@@ -236,8 +233,6 @@ pub(crate) const FAST_NAMES: [&str; FAST_COUNT] = [
     "probe_quick",
     "probe_fast",
     "probe_slow",
-    "root_srv_memo_hits",
-    "root_srv_memo_misses",
 ];
 
 #[repr(align(64))]
