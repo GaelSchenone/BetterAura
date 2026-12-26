@@ -3216,7 +3216,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     words[STREET_AT..LOOK_AT].copy_from_slice(&street().words(dt, outdoors));
     words[LOOK_AT..UNITS_AT].copy_from_slice(&[look.crease, by_room(look.by_room, outdoors)].map(f32::to_bits));
     if role == Role::Resolve {
-        words[UNITS_AT..].copy_from_slice(&units::words(outdoors, lowest, views.exposed, level > 0.0));
+        words[UNITS_AT..CAM_AT].copy_from_slice(&units::words(outdoors, lowest, views.exposed, level > 0.0));
     }
     // With the stand-in off nothing of ours is added, and what was noted last is none of this frame's.
     // (And `once = 1` notes another thing there.)
