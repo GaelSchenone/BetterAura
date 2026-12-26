@@ -94,7 +94,7 @@ for (const file of files) {
       reports.push({
         ts, grids: field(s, 'grids'), msGrid: field(s, 'ms_a_grid'), bottoms: field(s, 'bottoms_made'),
         msBottom: field(s, 'ms_a_bottom'), stillMs: field(s, 'still_ms'), movingMs: field(s, 'moving_ms'),
-        movedMs: field(s, 'moved_ms'), cells: field(s, 'cells_filled'),
+        movedMs: field(s, 'moved_ms'), reused: field(s, 'still_reused'), cells: field(s, 'cells_filled'),
       });
     } else if (line.includes('streaming pressure:')) {
       pressure++;
@@ -183,11 +183,12 @@ for (const file of files) {
     const fillSec = reports.reduce((s, r) => s + (r.grids || 0) * (r.msGrid || 0), 0) / 1000;
     const bottomSec = reports.reduce((s, r) => s + (r.bottoms || 0) * (r.msBottom || 0), 0) / 1000;
     const stillSec = sum('stillMs') / 1000, movingSec = sum('movingMs') / 1000, movedSec = sum('movedMs') / 1000;
+    const reused = sum('reused');
     const share = (s) => (interval > 0 ? `${f1(100 * s / interval)}%` : 'n/a');
     console.log(`rtproxy (${f2(interval)} s cubiertos por reportes, ${reports.length} reportes):`);
     console.log(`  CPU estimada: fills=${f1(fillSec)} s (${share(fillSec)} de 1 nucleo) | bottoms=${f1(bottomSec)} s (${share(bottomSec)}) | suma=${f1(fillSec + bottomSec)} s (${share(fillSec + bottomSec)})`);
     if (stillSec || movingSec || movedSec) {
-      console.log(`  desglose Layers::top: still=${f1(stillSec)} s (${share(stillSec)}) moving=${f1(movingSec)} s (${share(movingSec)}) moved=${f1(movedSec)} s (${share(movedSec)})`);
+      console.log(`  desglose Layers::top: still=${f1(stillSec)} s (${share(stillSec)}) moving=${f1(movingSec)} s (${share(movingSec)}) moved=${f1(movedSec)} s (${share(movedSec)})` + (reused ? ` | still reusada=${reused}` : ''));
     }
     const gridSamples = reports.filter((r) => r.grids);
     if (gridSamples.length) {

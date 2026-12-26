@@ -146,7 +146,7 @@ static TX: OnceLock<Option<SyncSender<Msg>>> = OnceLock::new();
 static CAMERA: Mutex<Option<[[f32; 4]; 4]>> = Mutex::new(None);
 
 /// Counts for the log line ([`report`]).
-static C: [AtomicU64; 26] = [const { AtomicU64::new(0) }; 26];
+static C: [AtomicU64; 27] = [const { AtomicU64::new(0) }; 27];
 const C_BOTTOMS: usize = 0;
 const C_TRIANGLES: usize = 1;
 const C_TRIS_KEPT: usize = 2;
@@ -179,6 +179,8 @@ const C_PANES: usize = 22;
 const C_MOVED_US: usize = 23;
 const C_STILL_US: usize = 24;
 const C_MOVING_US: usize = 25;
+/// Still grids reused by shifting the old one instead of making it anew (BetterAura).
+const C_STILL_REUSED: usize = 26;
 
 fn sender() -> Option<&'static SyncSender<Msg>> {
     TX.get_or_init(|| {
@@ -586,6 +588,13 @@ fn layers_on() -> bool {
     *ON.get_or_init(|| !std::env::var("LARP_SOFT_RT_VOXEL_LAYERS").is_ok_and(|v| v.trim() == "0"))
 }
 
+/// Whether a still grid being made anew is kept by shifting it by whole cells and filling only
+/// the new strips (BetterAura; `LARP_RT_STILL_REUSE=0` turns it off: the grid is placed whole).
+fn still_reuse() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("LARP_RT_STILL_REUSE").is_ok_and(|v| v.trim() == "0"))
+}
+
 /// The bottom level an instance names. Its id is left out: the title numbers its instances anew
 /// as their order changes.
 fn name_of(d: &[u32; 16]) -> [u32; 2] {
@@ -628,6 +637,8 @@ struct Seen {
 /// instance stands still if it moved from the last top level as most of the others did.
 struct Layers {
     still: Vec<u64>,
+    /// Scratch for shifting `still` (BetterAura).
+    scratch: Vec<u64>,
     /// When `still` was made.
     made: Option<Instant>,
     /// The instances' space of the last top level from that of `still`.
@@ -640,7 +651,15 @@ struct Layers {
 
 impl Layers {
     fn new() -> Self {
-        Layers { still: vec![0u64; 2 * WORDS], made: None, offset: [0.0; 3], last: HashMap::new(), last_eye: [0.0; 3], gone: 0 }
+        Layers {
+            still: vec![0u64; 2 * WORDS],
+            scratch: vec![0u64; 2 * WORDS],
+            made: None,
+            offset: [0.0; 3],
+            last: HashMap::new(),
+            last_eye: [0.0; 3],
+            gone: 0,
+        }
     }
 
     /// How far the instances' space moved since the last top level: the move most of the
@@ -715,12 +734,38 @@ impl Layers {
                 offset.iter().zip(STILL_MOST).any(|(o, most)| !(o.abs() < most)) || (self.gone > 0 && age >= STILL_GONE_MS) || age >= STILL_OLD_MS
             }
         };
+        let mut reused_shift = None;
         if anew {
-            self.still.fill(0);
-            self.offset = [0.0; 3];
+            if self.gone == 0 && self.made.is_some() && still_reuse() {
+                let dims = [NX as i32, NY as i32, NZ as i32];
+                let d: [i32; 3] = std::array::from_fn(|k| (self.offset[k] / CELL).round() as i32);
+                if (0..3).all(|k| d[k].unsigned_abs() < dims[k] as u32) {
+                    // BetterAura: the still grid is kept, moved by whole cells to the new
+                    // anchor; only the strips it no longer covers are rasterised again.
+                    shifted(&self.still, d, &mut self.scratch);
+                    std::mem::swap(&mut self.still, &mut self.scratch);
+                    let back: [f32; 3] = std::array::from_fn(|k| d[k] as f32 * CELL);
+                    for k in 0..3 {
+                        self.offset[k] -= back[k];
+                    }
+                    for s in stands.iter_mut() {
+                        if let Some((home, _)) = &mut s.1 {
+                            for k in 0..3 {
+                                home[k] -= back[k];
+                            }
+                        }
+                    }
+                    reused_shift = Some(d);
+                    C[C_STILL_REUSED].fetch_add(1, Relaxed);
+                }
+            }
+            if reused_shift.is_none() {
+                self.still.fill(0);
+                self.offset = [0.0; 3];
+                stands.iter_mut().for_each(|s| s.1 = None);
+            }
             self.made = Some(Instant::now());
             self.gone = 0;
-            stands.iter_mut().for_each(|s| s.1 = None);
             C[C_STILLS].fetch_add(1, Relaxed);
         }
         let offset = self.offset;
@@ -728,8 +773,26 @@ impl Layers {
         let (add, moving) = (pick(true), pick(false));
         let of = |which: &[usize]| -> Vec<&[u32; 16]> { which.iter().map(|&i| &instances[i]).collect() };
         let began_still = Instant::now();
+        if let Some(d) = reused_shift {
+            // Whatever never had cells is placed whole just below; only those kept in the old
+            // grid need the new strips.
+            let kept: Vec<&[u32; 16]> =
+                (0..instances.len()).filter(|&i| stands[i].0 && stands[i].1.is_some()).map(|i| &instances[i]).collect();
+            fill_strips(&mut self.still, origin, offset, &kept, bottoms, d);
+        }
         let added = fill_at(&mut self.still, origin, offset, &of(&add), bottoms);
         C[C_STILL_US].fetch_add(began_still.elapsed().as_micros() as u64, Relaxed);
+        if reused_shift.is_some() {
+            // BetterAura: with the grid moved, which kept instances still meet it can change;
+            // the same reach test `place` makes before its triangles keeps the count honest.
+            for (i, (still, kept)) in stands.iter_mut().enumerate() {
+                if *still
+                    && let Some((_, cells)) = kept
+                {
+                    *cells = reaches_grid(origin, offset, &instances[i], bottoms);
+                }
+            }
+        }
         for (&i, p) in add.iter().zip(&added) {
             if *p != Placed::Missing {
                 let at = place_of(&instances[i]);
@@ -774,13 +837,110 @@ fn fill(grid: &mut [u64], origin: [i32; 3], instances: &[[u32; 16]], bottoms: &H
     count(Placed::Cells)
 }
 
+/// A box of grid cells, `[lo, hi)` on each axis, a fill is kept to (BetterAura).
+#[derive(Clone, Copy)]
+struct Clip {
+    lo: [i32; 3],
+    hi: [i32; 3],
+}
+
+/// Moves the two layers of a grid by `d` cells: the cell at `g` goes to `g - d`; cells that leave
+/// the grid are dropped and those that enter it are left empty. Each layer is `[z][y][x]`, with
+/// `NX` bits a row (`NX / 64` words; the grid is 128 cells across).
+fn shifted(src: &[u64], d: [i32; 3], out: &mut [u64]) {
+    out.fill(0);
+    if !(0..3).all(|k| d[k].unsigned_abs() < [NX, NY, NZ][k] as u32) {
+        return;
+    }
+    const ROW: usize = NX / 64;
+    for layer in 0..2 {
+        let (s, o) = (&src[layer * WORDS..(layer + 1) * WORDS], &mut out[layer * WORDS..(layer + 1) * WORDS]);
+        for z in 0..NZ as i32 {
+            let sz = z + d[2];
+            if sz < 0 || sz >= NZ as i32 {
+                continue;
+            }
+            for y in 0..NY as i32 {
+                let sy = y + d[1];
+                if sy < 0 || sy >= NY as i32 {
+                    continue;
+                }
+                let base = ((sz as usize) * NY + sy as usize) * ROW;
+                let mut bits = 0u128;
+                for (i, &w) in s[base..base + ROW].iter().enumerate() {
+                    bits |= u128::from(w) << (64 * i);
+                }
+                let bits = if d[0] >= 0 { bits >> d[0] as u32 } else { bits << (-d[0]) as u32 };
+                let to = ((z as usize) * NY + y as usize) * ROW;
+                for i in 0..ROW {
+                    o[to + i] = (bits >> (64 * i)) as u64;
+                }
+            }
+        }
+    }
+}
+
+/// After [`shifted`] moved the old still grid by `d` cells, fills the cells it no longer covers
+/// with the instances kept in it (BetterAura). The covered cells are `[max(0, -d), min(N, N - d))`
+/// on each axis; the rest is split into at most six disjoint boxes, each filled clipped to it.
+fn fill_strips(grid: &mut [u64], origin: [i32; 3], offset: [f32; 3], kept: &[&[u32; 16]], bottoms: &HashMap<u64, Arc<Bottom>>, d: [i32; 3]) {
+    let dims = [NX as i32, NY as i32, NZ as i32];
+    let valid: [[i32; 2]; 3] = std::array::from_fn(|k| {
+        let lo = (-d[k]).max(0);
+        let hi = (dims[k] - d[k]).min(dims[k]);
+        [lo, hi.max(lo)]
+    });
+    let missing = |k: usize| -> Vec<[i32; 2]> {
+        let mut out = Vec::new();
+        if valid[k][0] > 0 {
+            out.push([0, valid[k][0]]);
+        }
+        if valid[k][1] < dims[k] {
+            out.push([valid[k][1], dims[k]]);
+        }
+        out
+    };
+    let mut boxes: Vec<Clip> = Vec::new();
+    for r in missing(0) {
+        boxes.push(Clip { lo: [r[0], 0, 0], hi: [r[1], NY as i32, NZ as i32] });
+    }
+    if valid[0][0] < valid[0][1] {
+        for r in missing(1) {
+            boxes.push(Clip { lo: [valid[0][0], r[0], 0], hi: [valid[0][1], r[1], NZ as i32] });
+        }
+        if valid[1][0] < valid[1][1] {
+            for r in missing(2) {
+                boxes.push(Clip {
+                    lo: [valid[0][0], valid[1][0], r[0]],
+                    hi: [valid[0][1], valid[1][1], r[1]],
+                });
+            }
+        }
+    }
+    for clip in boxes {
+        let _ = fill_at_clip(grid, origin, offset, kept, bottoms, Some(clip));
+    }
+}
+
 /// Adds to `grid` the instances, moved by `offset`; what came of each. [`threads`] threads take
 /// every so manyth instance each, in grids of their own that are joined after.
 fn fill_at(grid: &mut [u64], origin: [i32; 3], offset: [f32; 3], instances: &[&[u32; 16]], bottoms: &HashMap<u64, Arc<Bottom>>) -> Vec<Placed> {
+    fill_at_clip(grid, origin, offset, instances, bottoms, None)
+}
+
+/// [`fill_at`], kept to the cells of `clip` when one is given.
+fn fill_at_clip(
+    grid: &mut [u64],
+    origin: [i32; 3],
+    offset: [f32; 3],
+    instances: &[&[u32; 16]],
+    bottoms: &HashMap<u64, Arc<Bottom>>,
+    clip: Option<Clip>,
+) -> Vec<Placed> {
     // BetterAura: with one thread (<=12 logical processors) fill the grid in
     // place: no extra thread and no private 2*grid copy to zero and merge.
     if instances.len() <= FEW || threads() <= 1 {
-        return instances.iter().map(|d| place(grid, origin, offset, d, bottoms)).collect();
+        return instances.iter().map(|d| place(grid, origin, offset, d, bottoms, clip)).collect();
     }
     let mut out = vec![Placed::Nothing; instances.len()];
     let of = threads();
@@ -791,7 +951,7 @@ fn fill_at(grid: &mut [u64], origin: [i32; 3], offset: [f32; 3], instances: &[&[
                     lower_priority();
                     let mut own = vec![0u64; 2 * WORDS];
                     let placed: Vec<Placed> =
-                        instances.iter().skip(t).step_by(of).map(|d| place(&mut own, origin, offset, d, bottoms)).collect();
+                        instances.iter().skip(t).step_by(of).map(|d| place(&mut own, origin, offset, d, bottoms, clip)).collect();
                     (own, placed)
                 })
             })
@@ -831,8 +991,33 @@ fn roof_kept(all: &[u64], solid: &[u64], origin: [i32; 3], at: [f32; 3]) -> bool
     2 * filled(solid) >= filled(all) && open_above(solid, origin, at) <= open_above(all, origin, at) + 0.1
 }
 
-/// Adds one instance, moved by `offset`, to `grid`.
-fn place(grid: &mut [u64], origin: [i32; 3], offset: [f32; 3], d: &[u32; 16], bottoms: &HashMap<u64, Arc<Bottom>>) -> Placed {
+/// Whether an instance meets the grid (the test [`place`] makes before its triangles): its
+/// bottom is known, it is drawn, and its bounds reach the grid at `origin` and `offset`.
+fn reaches_grid(origin: [i32; 3], offset: [f32; 3], d: &[u32; 16], bottoms: &HashMap<u64, Arc<Bottom>>) -> bool {
+    let blas = u64::from(d[14]) | u64::from(d[15]) << 32;
+    if d[12] >> 24 == 0 || blas == 0 {
+        return false;
+    }
+    let Some(b) = bottoms.get(&blas) else { return false };
+    let lo = origin.map(|o| o as f32 * CELL);
+    let hi = [lo[0] + NX as f32 * CELL, lo[1] + NY as f32 * CELL, lo[2] + NZ as f32 * CELL];
+    let outside = |c: [f32; 3], r: f32| !c.iter().all(|v| v.is_finite()) || (0..3).any(|k| c[k] + r < lo[k] || c[k] - r > hi[k]);
+    let m: [f32; 12] = std::array::from_fn(|i| f32::from_bits(d[i]));
+    let at = |p: [f32; 3]| -> [f32; 3] {
+        [
+            m[0] * p[0] + m[1] * p[1] + m[2] * p[2] + m[3] + offset[0],
+            m[4] * p[0] + m[5] * p[1] + m[6] * p[2] + m[7] + offset[1],
+            m[8] * p[0] + m[9] * p[1] + m[10] * p[2] + m[11] + offset[2],
+        ]
+    };
+    let scale = (0..3)
+        .map(|r| (m[r * 4] * m[r * 4] + m[r * 4 + 1] * m[r * 4 + 1] + m[r * 4 + 2] * m[r * 4 + 2]).sqrt())
+        .fold(0f32, f32::max);
+    !outside(at(b.centre), b.radius * scale + CELL)
+}
+
+/// Adds one instance, moved by `offset`, to `grid` (only the cells of `clip`, if given).
+fn place(grid: &mut [u64], origin: [i32; 3], offset: [f32; 3], d: &[u32; 16], bottoms: &HashMap<u64, Arc<Bottom>>, clip: Option<Clip>) -> Placed {
     let lo = origin.map(|o| o as f32 * CELL);
     let hi = [lo[0] + NX as f32 * CELL, lo[1] + NY as f32 * CELL, lo[2] + NZ as f32 * CELL];
     let outside = |c: [f32; 3], r: f32| !c.iter().all(|v| v.is_finite()) || (0..3).any(|k| c[k] + r < lo[k] || c[k] - r > hi[k]);
@@ -865,6 +1050,14 @@ fn place(grid: &mut [u64], origin: [i32; 3], offset: [f32; 3], d: &[u32; 16], bo
         if outside(at(centre), radius * scale + CELL) {
             continue;
         }
+        if let Some(c) = clip {
+            let w = at(centre);
+            let cg: [f32; 3] = std::array::from_fn(|k| (w[k] / CELL).floor() - origin[k] as f32);
+            let rr = (radius * scale + CELL) / CELL;
+            if (0..3).any(|k| cg[k] + rr < c.lo[k] as f32 || cg[k] - rr >= c.hi[k] as f32) {
+                continue;
+            }
+        }
         for (k, t) in run.iter().enumerate() {
             let opaque = flags & 8 == 0 && (flags & 4 != 0 || n * RUN + k < b.opaque);
             let corner = |i: usize| -> [f32; 3] { at(std::array::from_fn(|k| b.lo[k] + f32::from(t[3 * i + k]) * b.step[k])) };
@@ -877,6 +1070,16 @@ fn place(grid: &mut [u64], origin: [i32; 3], offset: [f32; 3], d: &[u32; 16], bo
                 let y = i64::from(cell[1]) - i64::from(origin[1]);
                 let z = i64::from(cell[2]) - i64::from(origin[2]);
                 if (0..NX as i64).contains(&x) && (0..NY as i64).contains(&y) && (0..NZ as i64).contains(&z) {
+                    if let Some(c) = clip
+                        && ((x as i32) < c.lo[0]
+                            || (x as i32) >= c.hi[0]
+                            || (y as i32) < c.lo[1]
+                            || (y as i32) >= c.hi[1]
+                            || (z as i32) < c.lo[2]
+                            || (z as i32) >= c.hi[2])
+                    {
+                        return;
+                    }
                     let i = (z as usize * NY + y as usize) * NX + x as usize;
                     grid[i / 64] |= 1 << (i % 64);
                     if opaque {
@@ -1183,6 +1386,7 @@ pub(crate) fn report() {
         instances_placed = now(C_PLACED),
         instances_without_cells = now(C_MISSING),
         still_grids = take(C_STILLS),
+        still_reused = take(C_STILL_REUSED),
         still_added = take(C_ADDED),
         moving_placed = take(C_MOVING),
         found_again = format_args!("{}%", take(C_FOUND) * 100 / take(C_LOOKED).max(1)),
@@ -1358,6 +1562,37 @@ mod tests {
         }
         out.sort_unstable();
         out
+    }
+
+    #[test]
+    fn shifting_a_grid_moves_cells_by_whole_steps() {
+        let mut src = vec![0u64; 2 * WORDS];
+        let index = |x: usize, y: usize, z: usize| (z * NY + y) * NX + x;
+        let on = |g: &[u64], x: usize, y: usize, z: usize| {
+            let i = index(x, y, z);
+            g[i / 64] >> (i % 64) & 1 == 1
+        };
+        let set = |g: &mut [u64], x: usize, y: usize, z: usize| {
+            let i = index(x, y, z);
+            g[i / 64] |= 1 << (i % 64);
+        };
+        set(&mut src, 10, 20, 30);
+        let i = index(10, 20, 30);
+        src[WORDS + i / 64] |= 1 << (i % 64);
+        set(&mut src, NX - 1, NY - 1, NZ - 1);
+        let mut out = vec![0u64; 2 * WORDS];
+        shifted(&src, [3, -2, 1], &mut out);
+        // The cell at g goes to g - d: (10,20,30) to (7,22,29); (127,127,63) leaves the grid.
+        assert!(on(&out, 7, 22, 29) && on(&out[WORDS..], 7, 22, 29));
+        assert!(!on(&out, 10, 20, 30));
+        assert!(!on(&out, NX - 1, NY - 1, NZ - 1));
+        // A shift that large leaves nothing; none is the identity.
+        let mut far = vec![0u64; 2 * WORDS];
+        shifted(&src, [NX as i32, 0, 0], &mut far);
+        assert!(far.iter().all(|&w| w == 0));
+        let mut same = vec![0u64; 2 * WORDS];
+        shifted(&src, [0, 0, 0], &mut same);
+        assert_eq!(same, src);
     }
 
     #[test]

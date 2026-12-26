@@ -167,6 +167,15 @@ Corridas hechas por mí sobre `BetterAura-lab6` (mismo guardado del puente; el a
 - Se **quita el memo de root SRV** (código, campo y contadores) por no aportar; se mantiene `LARP_CBV_SCRATCH_REUSE` on por defecto y el resto de lo ganado.
 - Build de consolidación; la corrida de control se hará con `profile_hooks=off` y se probará `subrender_workers=5` (5 hilos de grabación, sin el hilo extra de AURA) contra `auto` (6) para ver si conviene en 4C/8T.
 
+**lab9 medido (corridas propias + usuario, `profile_hooks=off`):**
+- Con `subrender_workers=5`: tramo de manejo 00:11:45–00:14:35 (26 muestras, 4.783 draws medias): p50 12,9 · media 13,7 · `prep` 13,7 ms.
+- Con `subrender_workers=auto` (6 hilos, mismo exe): tramo 00:23:00–00:25:15 (26 muestras, **5.932 draws medias**, pico 7.893): p50 13,6 · media 13,9 · `prep` 10,7 ms; franja 5k–6,5k p50 13,6 vs 12,6 y 6,5k–9k p50 12,3 vs 10,3. **auto (6 hilos) rinde igual o mejor con ~24 % más de draws** → se deja `auto`.
+- `rtproxy` en la zona nocturna de manejo: 195 grids en 175 s, 24,2 s de CPU de grid + 4,3 s de bottoms = 16,3 % de un núcleo; **`still_ms` 14,6 s (122 still grids, ~120 ms cada uno)**, `moving_ms` 8,8 s. Rehacer la capa de estáticos cada ~12 m de avance es el costo dominante.
+
+**lab10 (en construcción):**
+- **Optimización real (`rtproxy.rs`):** al rehacerse la capa `still` (avance de cámara o antigüedad), en vez de limpiar y re-voxelizar todos los estáticos, se **desplaza la rejilla anterior por celdas enteras** (`shifted`, 2 capas, bitset 128×128×64) y el `offset` se guarda como resto fraccional exacto (misma retícula, sin pérdida de alineación). Sólo se rasterizan las franjas nuevas que la rejilla vieja ya no cubre (`fill_strips`, hasta 6 cajas disjuntas con `place` recortado a `Clip` + poda por runs) y las instancias nuevas (`add`). Si algo de la capa se movió/desapareció (`gone>0`) o el salto sale de la rejilla, se hace el rebuild completo de siempre. `reaches_grid` recalcula el bool `cells` de las instancias guardadas para mantener `placed`/`gone` exactos. Interruptor `LARP_RT_STILL_REUSE=0` para A/B y fallback. Contador `still_reused` en el reporte de rtproxy y en el analizador. Tests: `shifting_a_grid_moves_cells_by_whole_steps` + el test de consistencia de 40 pasos comparando contra llenado completo (pasa).
+- **Medición esperada:** `still_ms` (14,6 s / 175 s) debería caer fuerte en manejo; `rtproxy` total < 10 % de un núcleo. A/B limpio con `LARP_RT_STILL_REUSE=0` vs default sobre la misma ruta.
+
 ### Protocolo de prueba (laboratorios)
 1. Cada build nuevo va a su propia carpeta `BetterAura-labN\BetterAura`, copiando saves y `game-dir.txt` del laboratorio anterior, sin `cache-betteraura\pipelines` (el manifiesto liga el hash del exe; copiarlo dispara ~83k pipelines a compilar) y conservando `dstorage`/`shaders`.
 2. Primera entrada en frío: dejar que compile los pipelines que el mundo pide; después jugar normal 10–15 min por la misma zona/ruta.
