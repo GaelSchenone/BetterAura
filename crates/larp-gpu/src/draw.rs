@@ -738,6 +738,9 @@ pub(crate) struct State {
     scratch: Scratch,
     /// Host copies the list's draws found by address ([`Memo`]).
     memo: Memo,
+    /// Resolved root SRVs by `(compute, root slot)` for this list, refresh,
+    /// frame and buffer sequence ([`RootSrvMemo`]).
+    root_srv_memo: Vec<Option<RootSrvMemo>>,
     /// What the host list's vertex buffers and its index buffer were recorded
     /// from ([`InputKey`]); none: the next draw that reads them records them.
     input_vertex: Option<InputKey>,
@@ -980,6 +983,23 @@ impl Asker {
             Asker::TableView => "a table's buffer view",
         }
     }
+}
+
+/// A root shader resource view resolved for a list: within one list, refresh
+/// epoch, frame and buffer sequence the same address, declared size and bias
+/// give the same GPU address, and the exact refresh it asked for is already
+/// registered in the list (`refresh_root_srv`'s `defer_exact` inserts once).
+struct RootSrvMemo {
+    address: u64,
+    size: u64,
+    biased: bool,
+    list_id: u64,
+    refresh: u64,
+    frame: u64,
+    buffer_seq: u64,
+    gpu: Option<u64>,
+    /// The copy whose `used_again` the memo hit still notes, as `Memo::find_ref` would.
+    shadow: Option<Arc<crate::shadow::Shadow>>,
 }
 
 /// Slots of a [`Memo`].
@@ -2773,6 +2793,7 @@ impl State {
         self.invalidate_bundle_views();
         self.transient_tables.invalidate();
         self.memo.clear();
+        self.root_srv_memo.clear();
         self.indirect_args_pin = None;
         self.indirect_count_pin = None;
         self.input_vertex = None;
@@ -5978,6 +5999,7 @@ impl State {
             part,
             scratch,
             memo,
+            root_srv_memo,
             input_vertex,
             input_index,
             input_copies,
@@ -6093,6 +6115,7 @@ impl State {
         *part = 0;
         scratch.clear();
         memo.clear();
+        root_srv_memo.clear();
         *input_vertex = None;
         *input_index = None;
         input_copies.clear();
@@ -7930,7 +7953,7 @@ impl State {
                         #[cfg(feature = "diagnostics")]
                         crate::nullviews::clear();
                         // The shader adds the bytes a raw view begins early by.
-                        let Ok(gpu) = self.root_srv(list, address, size, plan.biased(slot)) else {
+                        let Ok(gpu) = self.root_srv(list, compute, slot, address, size, plan.biased(slot)) else {
                             return false;
                         };
                         if !root_srv_at(&mut self.sent, list, gpu, param, compute) {
@@ -8179,7 +8202,15 @@ impl State {
     /// streams of a cutscene frame reach further, and what lay past the
     /// first megabyte was never brought up to date - meshes without bodies,
     /// exploded triangles.)
-    fn root_srv(&mut self, list: &HostList, address: u64, size: u64, biased: bool) -> Lookup<u64> {
+    fn root_srv(
+        &mut self,
+        list: &HostList,
+        compute: bool,
+        slot: u8,
+        address: u64,
+        size: u64,
+        biased: bool,
+    ) -> Lookup<u64> {
         #[cfg(feature = "diagnostics")]
         let null = |why: u8| {
             crate::nullviews::path(crate::nullviews::PATH_ROOT);
@@ -8187,35 +8218,85 @@ impl State {
         };
         #[cfg(feature = "diagnostics")]
         use crate::descriptor::host::buffer_null;
-        if crate::shadow::in_null_page(address) {
-            return Ok(None);
+        // BetterAura: the same root SRV on the same list, refresh epoch, frame
+        // and buffer sequence resolves the same way; its exact refresh is
+        // already registered (defer_exact deduplicates by range).
+        let at = usize::from(compute) * 256 + usize::from(slot);
+        let context = (
+            list.id(),
+            list.refresh_key().1,
+            crate::frame::current(),
+            crate::descriptor::stage::buffer_seq(),
+        );
+        if self.root_srv_memo.len() <= at {
+            self.root_srv_memo.resize_with(at + 1, || None);
         }
-        let (gpu, offset) = if self.in_upload_block(address) {
-            let Some((offset, gpu)) = self.upload_view(list, address) else {
-                #[cfg(feature = "diagnostics")]
-                null(buffer_null::NO_COPY);
-                return Ok(None);
-            };
-            (gpu, offset)
-        } else {
-            let Some(s) = self.memo.find_ref(address, 1, Asker::RootSrv)? else {
-                #[cfg(feature = "diagnostics")]
-                null(buffer_null::NO_COPY);
-                return Ok(None);
-            };
-            refresh_root_srv(list, s, address, size, s.left(address));
-            (s.gpu(address), s.offset(address))
-        };
-        Ok(match (biased, offset & 15) {
-            (true, bias) => Some(gpu - bias),
-            (false, 0) => Some(gpu),
-            (false, _) => {
-                once!(address = format_args!("{address:#x}"), "root SRV: not on 16 bytes, it reads zeros");
-                #[cfg(feature = "diagnostics")]
-                null(buffer_null::ROOT_OFF_16);
-                None
+        if let Some(m) = &self.root_srv_memo[at]
+            && m.address == address
+            && m.size == size
+            && m.biased == biased
+            && m.list_id == context.0
+            && m.refresh == context.1
+            && m.frame == context.2
+            && m.buffer_seq == context.3
+        {
+            if let Some(shadow) = &m.shadow {
+                shadow.used_again();
             }
-        })
+            if hookprof::on() {
+                hookprof::add_fast(Fast::RootSrvMemoHits, 1);
+            }
+            return Ok(m.gpu);
+        }
+        let mut kept_shadow: Option<Arc<crate::shadow::Shadow>> = None;
+        let result = 'resolve: {
+            if crate::shadow::in_null_page(address) {
+                break 'resolve None;
+            }
+            let (gpu, offset) = if self.in_upload_block(address) {
+                let Some((offset, gpu)) = self.upload_view(list, address) else {
+                    #[cfg(feature = "diagnostics")]
+                    null(buffer_null::NO_COPY);
+                    break 'resolve None;
+                };
+                (gpu, offset)
+            } else {
+                let Some(s) = self.memo.find_ref(address, 1, Asker::RootSrv)? else {
+                    #[cfg(feature = "diagnostics")]
+                    null(buffer_null::NO_COPY);
+                    break 'resolve None;
+                };
+                refresh_root_srv(list, s, address, size, s.left(address));
+                let resolved = (s.gpu(address), s.offset(address));
+                kept_shadow = Some(s.clone());
+                resolved
+            };
+            match (biased, offset & 15) {
+                (true, bias) => Some(gpu - bias),
+                (false, 0) => Some(gpu),
+                (false, _) => {
+                    once!(address = format_args!("{address:#x}"), "root SRV: not on 16 bytes, it reads zeros");
+                    #[cfg(feature = "diagnostics")]
+                    null(buffer_null::ROOT_OFF_16);
+                    None
+                }
+            }
+        };
+        self.root_srv_memo[at] = Some(RootSrvMemo {
+            address,
+            size,
+            biased,
+            list_id: context.0,
+            refresh: context.1,
+            frame: context.2,
+            buffer_seq: context.3,
+            gpu: result,
+            shadow: kept_shadow,
+        });
+        if hookprof::on() {
+            hookprof::add_fast(Fast::RootSrvMemoMisses, 1);
+        }
+        Ok(result)
     }
 
     /// For a shader that reads buffers through descriptors from tables or

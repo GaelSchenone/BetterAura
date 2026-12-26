@@ -156,7 +156,12 @@ Corridas hechas por mí sobre `BetterAura-lab6` (mismo guardado del puente; el a
   - `table_list_entry` (tiempo del `list_entry` dentro de `table_stand`) y contadores `stand_bytes` / `stand_list_entry`;
   - `memo_hits` / `memo_misses` de `StagedMemo` (todos los llamadores);
   - resultado de `probe_or_take` en vistas promovidas: `probe_quick` / `probe_fast` / `probe_slow` (más `promoted_fallback_calls`).
-- **Siguiente (lab8):** según esos números, optimizar el loop de `stand`/`list_entry` (~121 ms) o la resolución promovida de tablas (`promoted_table_srv` + `promoted_bundle`, 108 ms) atacando la rama que domine.
+**lab7 medido (54 muestras, 3.640 draws/frame):** p50 17,1 · p95 18,4 · media 16,8; `hooks` 310,9 ms/frame. `table_stand` 191,0 (records 24,8 · entries 3,9 · put 4,2 · **`table_list_entry` 86,2 en 168.451 llamadas (0,512 µs)** · resto ~72). `promoted_table_srv` 65,5 + `promoted_bundle` 59,7 + `promoted_table_uav` 8,5 + `promoted_views` 26,2; `root_srv` 50,7; `promoted_cbv` 32,1 (0,70 µs/etapa; −9 % vs lab6 sin CBV reuse); `head_native` 86,9.
+- **Vistas promovidas:** 402.011 llamadas/frame; `probe_quick` 10.587, **`probe_fast` 129.103**, `probe_slow` 1.996; fallback real 2.431 (0,6 %). `StagedMemo`: 286.914 aciertos / 300.618 fallos (48,8 %). El camino dominante es `ProbeOrTake::Fast`: el descriptor ya está en staging, pero la lista actual todavía no lo marcó listo → hace `readable(...)` (registra refresh/defer) + `seen.made_ready`; es trabajo por lista.
+
+**lab8 (en construcción):**
+- **Optimización real:** memo de resolución de **root SRV** por `(compute, slot)` en `State`: si dirección, tamaño, bias, lista, época de refresh, frame y `buffer_seq` no cambiaron, devuelve la misma GPU VA sin `memo.find_ref`, `refresh_root_srv` (`defer_exact` con lock+hash) ni `gpu()/offset()`; llama `used_again()` sobre el shadow guardado para conservar el efecto de `find_ref`. Objetivo: `root_srv` 50,7 ms/frame.
+- Contadores `root_srv_memo_hits` / `root_srv_memo_misses` para medir cuánto acierta.
 
 ### Protocolo de prueba (laboratorios)
 1. Cada build nuevo va a su propia carpeta `BetterAura-labN\BetterAura`, copiando saves y `game-dir.txt` del laboratorio anterior, sin `cache-betteraura\pipelines` (el manifiesto liga el hash del exe; copiarlo dispara ~83k pipelines a compilar) y conservando `dstorage`/`shaders`.
