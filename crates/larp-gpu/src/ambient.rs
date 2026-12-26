@@ -749,11 +749,12 @@ fn floor() -> f32 {
     *SET.get_or_init(|| env_floor(std::env::var("LARP_AMBIENT_FLOOR").ok().as_deref()))
 }
 
-/// BetterAura: the voxel visibility pass's tuning: how far the sky rays reach, the radius of
-/// contact occlusion, its strength, and the share of the hit (bounced) light:
-/// `LARP_AMBIENT_SKY_REACH`, `_AO_REACH`, `_AO_STRENGTH`, `_BOUNCE`.
-fn vis_tuning() -> [f32; 4] {
-    static SET: OnceLock<[f32; 4]> = OnceLock::new();
+/// BetterAura: the voxel visibility pass's tuning and the depth SSAO's: how far the sky rays
+/// reach, the radius of contact occlusion, its strength, the share of the hit (bounced) light,
+/// the depth SSAO's gain and its reach: `LARP_AMBIENT_SKY_REACH`, `_AO_REACH`, `_AO_STRENGTH`,
+/// `_BOUNCE`, `_SSAO`, `_SSAO_REACH`.
+fn vis_tuning() -> [f32; 6] {
+    static SET: OnceLock<[f32; 6]> = OnceLock::new();
     *SET.get_or_init(|| {
         let get = |name: &str, default: f32, least: f32, most: f32| {
             std::env::var(name).ok().and_then(|v| v.trim().parse::<f32>().ok()).filter(|v| v.is_finite()).unwrap_or(default).clamp(least, most)
@@ -763,6 +764,8 @@ fn vis_tuning() -> [f32; 4] {
             get("LARP_AMBIENT_AO_REACH", 2.0, 0.25, 6.0),
             get("LARP_AMBIENT_AO_STRENGTH", 0.65, 0.0, 1.0),
             get("LARP_AMBIENT_BOUNCE", 0.35, 0.0, 1.0),
+            get("LARP_AMBIENT_SSAO", 1.8, 0.0, 6.0),
+            get("LARP_AMBIENT_SSAO_REACH", 0.9, 0.2, 3.0),
         ]
     })
 }
@@ -771,12 +774,12 @@ fn vis_tuning() -> [f32; 4] {
 /// visibility pass's tuning, and whether it is on (`voxels_ready`).
 fn camera_words() -> [u32; 16] {
     let mut words = [0u32; 16];
-    let [sky_reach, ao_reach, ao_strength, bounce] = vis_tuning();
+    let [sky_reach, ao_reach, ao_strength, bounce, ssao_gain, ssao_reach] = vis_tuning();
     let axes = crate::rtproxy::camera_axes();
     let ready = axes.is_some()
         && larp_shader::soft_rt_miss()
         && larp_shader::soft_rt_voxels()
-        && crate::rtproxy::voxels_address().is_some();
+        && crate::rtproxy::voxels_static_address().is_some();
     if let Some((right, up, back)) = axes {
         for (k, v) in right.into_iter().enumerate() {
             words[k] = v.to_bits();
@@ -793,6 +796,8 @@ fn camera_words() -> [u32; 16] {
     words[11] = ao_strength.to_bits();
     words[12] = bounce.to_bits();
     words[13] = u32::from(ready);
+    words[14] = ssao_gain.to_bits();
+    words[15] = ssao_reach.to_bits();
     words
 }
 
@@ -1093,7 +1098,7 @@ cbuffer Set : register(b0) {
     float cam_rx; float cam_ry; float cam_rz; float cam_ux;
     float cam_uy; float cam_uz; float cam_bx; float cam_by;
     float cam_bz; float sky_reach; float ao_reach; float ao_strength;
-    float bounce_share; uint voxels_ready; float vis_pad0; float vis_pad1;
+    float bounce_share; uint voxels_ready; float ssao_gain; float ssao_reach;
 };
 Texture2D<float> depth : register(t0);
 // One over the title's pre-exposure and the pre-exposure: what its program just before this one made the
@@ -1845,9 +1850,34 @@ void raise(uint3 at : SV_DispatchThreadID) {
         // Never shut: a crease is darker, not black.
         open = max(saturate(1.0 - strength * 2.0 * sum / N), crease);
     }
+    // BetterAura lab15: contact ambient occlusion from the depth buffer, at pixel resolution: two
+    // rings of 8 taps (0.32 m and `ssao_reach`), a tap an occluder when it lies toward the normal
+    // from the texel's plane and within reach; `ssao_gain` scales how dark a contact gets.
+    float ssao = 1.0;
+    if (ssao_gain > 0.0 && c.z < 400.0) {
+        float scale = size.y / (2.0 * tan_y * max(c.z, 0.05));
+        float occ = 0.0;
+        const int NS = 8;
+        for (int i = 0; i < 2 * NS; i++) {
+            float rm = i < NS ? min(0.32, ssao_reach) : max(ssao_reach, 0.32);
+            float a = noise * 6.2831853 + float(i) * 2.399963 + (i < NS ? 0.31 : 0.93);
+            float rr = sqrt((float(i % NS) + 0.5) / float(NS)) * rm;
+            int2 q = clamp(p + int2(round(float2(cos(a), sin(a)) * rr * scale)), int2(0, 0), int2(size) - 1);
+            float3 there = seen(q, size);
+            float3 v = there - c;
+            float vv = dot(v, v);
+            float range = rm * 1.5;
+            if (there.z < 999.0 && vv < range * range) {
+                float vn = dot(v, n) - (0.002 * c.z + 0.008);
+                if (vn > 0.0) occ += (vn / sqrt(vv + 0.001)) * saturate(1.0 - vv / (range * range));
+            }
+        }
+        occ /= float(2 * NS);
+        ssao = saturate(1.0 - ssao_gain * occ);
+    }
     float3 found;
     if (constant > 0.0) {
-        found = float3(1.0, 0.98, 0.94) * constant * open;
+        found = float3(1.0, 0.98, 0.94) * constant * open * ssao;
         light[p] = pack(found);
         return;
     }
@@ -1887,21 +1917,29 @@ void raise(uint3 at : SV_DispatchThreadID) {
     found = all + 1.2 * float3(dot(sr.xyz, n), dot(sg.xyz, n), dot(sb.xyz, n)) / sum;
     found = clamp(found, 0.2 * all, 2.5 * all);
     found = lerp(found, cells[CELLS].rgb, hold_by) * level * open;
-    float ao = 1.0, sky_here = 1.0, bounce_here = 0.0;
+    float vox_ao = 1.0, sky_here = 1.0, bounce_here = 0.0;
     if (voxels_ready != 0u && sum > 0.0) {
-        ao = vao / sum;
+        vox_ao = vao / sum;
         sky_here = vsky / sum;
         bounce_here = vbounce / sum;
-        // BetterAura: the screen estimate is indirect light: occluded where the geometry closes in.
-        found *= ao;
     }
+    // BetterAura: both occlusions (the voxel grid's and the depth SSAO's) weigh on all the
+    // indirect light, so contacts under feet and at curbs are darker than the open shade.
+    float ao = vox_ao * ssao;
+    found *= ao;
     // What is off screen still lights: the sky in a street's shade, a little in a dark room.
     float3 street = cells[OUTDOORS].rgb * sky_share * ao;
     if (by_room > 0.0) street *= min(1.0, max(by_room * dot(cells[CELLS].rgb, LUMA), ROOM_LEAST) / max(dot(street, LUMA), 1e-9));
     // BetterAura: the sky's own light, remembered in `mean` (`cells[RULE].yzw`), scaled by how open
     // the place is (`sky_share`) and by the point's own view of the sky and nearby surfaces
-    // (`sky_here`, `bounce_here` from the voxel grid), so shade and rooms take shape.
-    float3 sky_fill = cells[RULE].yzw * sky_share * level * (sky_here + bounce_share * bounce_here);
+    // (`sky_here`, `bounce_here` from the voxel grid); the bounce mixes the sky with the street's
+    // light so it is not always cold. It all goes through the depth SSAO (`ao`).
+    float3 bounce_col = 0.5 * (cells[RULE].yzw + cells[OUTDOORS].rgb);
+    float3 sky_fill = cells[RULE].yzw * sky_share * level;
+    if (voxels_ready != 0u && sum > 0.0) {
+        sky_fill = (cells[RULE].yzw * sky_here + bounce_share * bounce_here * bounce_col) * sky_share * level;
+    }
+    sky_fill = max(sky_fill, 0.0) * ao;
     if (bad(sky_fill)) sky_fill = 0.0;
     found = max(found, max(max(street, sky_fill), least_here * ao) * open);
     found = bad(found) ? 0.0 : max(found, 0.0);
@@ -3247,7 +3285,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
         // (Read where `units` says so alone; some buffer all the same.)
         l.SetComputeRootShaderResourceView(5, views.exposed.unwrap_or(pass.points.GetGPUVirtualAddress()));
         // BetterAura: the published voxel grid for `visibility` (cells as a safe stand-in if none).
-        l.SetComputeRootShaderResourceView(6, crate::rtproxy::voxels_address().unwrap_or_else(|| pass.cells.GetGPUVirtualAddress()));
+        l.SetComputeRootShaderResourceView(6, crate::rtproxy::voxels_static_address().unwrap_or_else(|| pass.cells.GetGPUVirtualAddress()));
         let run = |pso: &ID3D12PipelineState, x, y, z| {
             l.SetPipelineState(pso);
             l.Dispatch(x, y, z);
@@ -4517,7 +4555,7 @@ mod tests {
             names[CAM_AT..],
             [
                 "cam_rx", "cam_ry", "cam_rz", "cam_ux", "cam_uy", "cam_uz", "cam_bx", "cam_by", "cam_bz",
-                "sky_reach", "ao_reach", "ao_strength", "bounce_share", "voxels_ready", "vis_pad0", "vis_pad1",
+                "sky_reach", "ao_reach", "ao_strength", "bounce_share", "voxels_ready", "ssao_gain", "ssao_reach",
             ]
         );
         // The numbers after the outdoors' that the read-back copies, in its order.

@@ -276,6 +276,10 @@ unsafe impl Sync for Ring {}
 
 static RING_BUFS: OnceLock<Option<Ring>> = OnceLock::new();
 static PUBLISHED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// BetterAura: a second ring with the same grids but the still layer alone (no moving instances),
+/// for the ambient visibility pass, so characters and cars do not occlude themselves.
+static RING_STATIC_BUFS: OnceLock<Option<Ring>> = OnceLock::new();
+static PUBLISHED_STATIC: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 /// The camera's position (bits) at the top level of each buffer's grid; NaN: not known.
 static EYES: [[std::sync::atomic::AtomicU32; 3]; RING] =
     [const { [const { std::sync::atomic::AtomicU32::new(0x7fc0_0000) }; 3] }; RING];
@@ -310,26 +314,30 @@ fn shift_on() -> bool {
     *ON.get_or_init(|| !std::env::var("LARP_SOFT_RT_VOXEL_SHIFT").is_ok_and(|v| v.trim() == "0"))
 }
 
+fn build_ring() -> Option<Ring> {
+    let host = crate::host::host()?;
+    let mut bufs = Vec::with_capacity(RING);
+    for _ in 0..RING {
+        let Some((buffer, bytes)) = host.upload_buffer(crate::hostmem::Pool::RayTracing, VOXEL_BYTES as u64) else {
+            tracing::warn!("ray tracing proxies: no buffer for the voxel grid; the walks answer as without it");
+            return None;
+        };
+        // SAFETY: a mapped upload buffer of that many bytes; no grid until one is written.
+        unsafe { std::ptr::write_bytes(bytes, 0, VOXEL_BYTES) };
+        // SAFETY: a live buffer.
+        let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+        bufs.push((buffer, bytes as usize, gpu));
+    }
+    let _ = march();
+    Some(Ring { bufs })
+}
+
 fn ring() -> Option<&'static Ring> {
-    RING_BUFS
-        .get_or_init(|| {
-            let host = crate::host::host()?;
-            let mut bufs = Vec::with_capacity(RING);
-            for _ in 0..RING {
-                let Some((buffer, bytes)) = host.upload_buffer(crate::hostmem::Pool::RayTracing, VOXEL_BYTES as u64) else {
-                    tracing::warn!("ray tracing proxies: no buffer for the voxel grid; the walks answer as without it");
-                    return None;
-                };
-                // SAFETY: a mapped upload buffer of that many bytes; no grid until one is written.
-                unsafe { std::ptr::write_bytes(bytes, 0, VOXEL_BYTES) };
-                // SAFETY: a live buffer.
-                let gpu = unsafe { buffer.GetGPUVirtualAddress() };
-                bufs.push((buffer, bytes as usize, gpu));
-            }
-            let _ = march();
-            Some(Ring { bufs })
-        })
-        .as_ref()
+    RING_BUFS.get_or_init(build_ring).as_ref()
+}
+
+fn static_ring() -> Option<&'static Ring> {
+    RING_STATIC_BUFS.get_or_init(build_ring).as_ref()
 }
 
 /// The GPU address of the newest grid, for `t<SLOT_VOXELS>` (a header without a grid until there
@@ -337,6 +345,13 @@ fn ring() -> Option<&'static Ring> {
 pub(crate) fn voxels_address() -> Option<u64> {
     let r = ring()?;
     Some(r.bufs[PUBLISHED.load(std::sync::atomic::Ordering::Acquire)].2)
+}
+
+/// BetterAura: the GPU address of the newest still-only grid (no moving instances), which the
+/// ambient visibility pass marches; `None` if the buffers could not be made.
+pub(crate) fn voxels_static_address() -> Option<u64> {
+    let r = static_ring()?;
+    Some(r.bufs[PUBLISHED_STATIC.load(std::sync::atomic::Ordering::Acquire)].2)
 }
 
 fn header_word(r: &Ring, k: usize, word: usize, value: u32) {
@@ -361,10 +376,18 @@ fn shift_to(eye: [f32; 3]) {
     for a in 0..3 {
         header_word(r, k, a, if far { 0 } else { shift[a].to_bits() });
     }
+    if let Some(Some(r2)) = RING_STATIC_BUFS.get() {
+        let k2 = PUBLISHED_STATIC.load(std::sync::atomic::Ordering::Acquire);
+        header_word(r2, k2, 3, u32::from(!far));
+        for a in 0..3 {
+            header_word(r2, k2, a, if far { 0 } else { shift[a].to_bits() });
+        }
+    }
 }
 
-/// Writes `grid`, placed for a camera at `eye`, to the next buffer and publishes it.
-fn publish(grid: &[u64], eye: Option<[f32; 3]>) {
+/// Writes `grid` (and `still`, the same grid without the moving instances) for a camera at `eye`
+/// to the next buffers and publishes them.
+fn publish(grid: &[u64], still: &[u64], eye: Option<[f32; 3]>) {
     let Some(Some(r)) = RING_BUFS.get() else { return };
     let k = (PUBLISHED.load(std::sync::atomic::Ordering::Relaxed) + 1) % RING;
     let at = r.bufs[k].1 as *mut u8;
@@ -373,6 +396,16 @@ fn publish(grid: &[u64], eye: Option<[f32; 3]>) {
     let [start, step, most] = march();
     for (word, value) in [(0, 0), (1, 0), (2, 0), (3, 1), (4, start.to_bits()), (5, step.to_bits()), (6, most.to_bits())] {
         header_word(r, k, word, value);
+    }
+    if let Some(Some(r2)) = RING_STATIC_BUFS.get() {
+        let k2 = (PUBLISHED_STATIC.load(std::sync::atomic::Ordering::Relaxed) + 1) % RING;
+        let at2 = r2.bufs[k2].1 as *mut u8;
+        // SAFETY: as above, for the still-only grid.
+        unsafe { std::ptr::copy_nonoverlapping(still.as_ptr().cast::<u8>(), at2.add(VOXEL_HEADER), NX * NY * NZ / 8) };
+        for (word, value) in [(0, 0), (1, 0), (2, 0), (3, 1), (4, start.to_bits()), (5, step.to_bits()), (6, most.to_bits())] {
+            header_word(r2, k2, word, value);
+        }
+        PUBLISHED_STATIC.store(k2, std::sync::atomic::Ordering::Release);
     }
     let eye = eye.unwrap_or([f32::NAN; 3]);
     for a in 0..3 {
@@ -519,7 +552,14 @@ fn worker(rx: Receiver<Msg>) {
         C[C_OCCUPIED].store(occupied, Relaxed);
         C[C_PLACED].store(placed, Relaxed);
         if voxels_on() {
-            publish(if see_through { solid } else { all }, eye);
+            let dynamic = if see_through { solid } else { all };
+            let still_layer = if layers_on() {
+                let (still_all, still_solid) = layers.still.split_at(WORDS);
+                if see_through { still_solid } else { still_all }
+            } else {
+                dynamic
+            };
+            publish(dynamic, still_layer, eye);
         }
         if let Some(dir) = &dump
             && dumped < DUMP_MOST
