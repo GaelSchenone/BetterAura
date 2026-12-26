@@ -1850,29 +1850,31 @@ void raise(uint3 at : SV_DispatchThreadID) {
         // Never shut: a crease is darker, not black.
         open = max(saturate(1.0 - strength * 2.0 * sum / N), crease);
     }
-    // BetterAura lab15: contact ambient occlusion from the depth buffer, at pixel resolution: two
-    // rings of 8 taps (0.32 m and `ssao_reach`), a tap an occluder when it lies toward the normal
-    // from the texel's plane and within reach; `ssao_gain` scales how dark a contact gets.
+    // BetterAura lab16: three rings of 8 taps: a close one (0.12 m) for faces and contacts, the
+    // mid one (0.36 m) and the wide one (`ssao_reach`); `ssao_gain` scales how dark a contact gets.
     float ssao = 1.0;
     if (ssao_gain > 0.0 && c.z < 400.0) {
         float scale = size.y / (2.0 * tan_y * max(c.z, 0.05));
-        float occ = 0.0;
+        float occ = 0.0, weighs = 0.0;
         const int NS = 8;
-        for (int i = 0; i < 2 * NS; i++) {
-            float rm = i < NS ? min(0.32, ssao_reach) : max(ssao_reach, 0.32);
-            float a = noise * 6.2831853 + float(i) * 2.399963 + (i < NS ? 0.31 : 0.93);
+        for (int i = 0; i < 3 * NS; i++) {
+            int ring = i / NS;
+            float rm = ring == 0 ? 0.12 : ring == 1 ? min(0.36, max(ssao_reach, 0.12)) : max(ssao_reach, 0.36);
+            float wt = ring == 0 ? 3.0 : ring == 1 ? 1.5 : 1.0;
+            float a = noise * 6.2831853 + float(i) * 2.399963 + float(ring) * 0.57;
             float rr = sqrt((float(i % NS) + 0.5) / float(NS)) * rm;
             int2 q = clamp(p + int2(round(float2(cos(a), sin(a)) * rr * scale)), int2(0, 0), int2(size) - 1);
             float3 there = seen(q, size);
             float3 v = there - c;
             float vv = dot(v, v);
             float range = rm * 1.5;
+            weighs += wt;
             if (there.z < 999.0 && vv < range * range) {
                 float vn = dot(v, n) - (0.002 * c.z + 0.008);
-                if (vn > 0.0) occ += (vn / sqrt(vv + 0.001)) * saturate(1.0 - vv / (range * range));
+                if (vn > 0.0) occ += wt * (vn / sqrt(vv + 0.001)) * saturate(1.0 - vv / (range * range));
             }
         }
-        occ /= float(2 * NS);
+        occ /= weighs;
         ssao = saturate(1.0 - ssao_gain * occ);
     }
     float3 found;
@@ -1934,10 +1936,17 @@ void raise(uint3 at : SV_DispatchThreadID) {
     // the place is (`sky_share`) and by the point's own view of the sky and nearby surfaces
     // (`sky_here`, `bounce_here` from the voxel grid); the bounce mixes the sky with the street's
     // light so it is not always cold. It all goes through the depth SSAO (`ao`).
+    // BetterAura lab16: hemisphere gradient by the surface's normal in the world (the title's
+    // world is Z up): up-facing surfaces take more sky, down-facing ones take the ground's bounce,
+    // vertical ones a mix, so faces and figures take form in the shade.
+    float3 n_world = float3(cam_rx, cam_ry, cam_rz) * n.x + float3(cam_ux, cam_uy, cam_uz) * n.y - float3(cam_bx, cam_by, cam_bz) * n.z;
+    float upness = saturate(0.5 + 0.5 * n_world.z);
+    float sky_dir = lerp(0.60, 1.25, upness);
+    float ground_dir = lerp(1.0, 0.0, upness);
     float3 bounce_col = 0.5 * (cells[RULE].yzw + cells[OUTDOORS].rgb);
-    float3 sky_fill = cells[RULE].yzw * sky_share * level;
+    float3 sky_fill = cells[RULE].yzw * sky_share * level * lerp(0.85, 1.15, upness);
     if (voxels_ready != 0u && sum > 0.0) {
-        sky_fill = (cells[RULE].yzw * sky_here + bounce_share * bounce_here * bounce_col) * sky_share * level;
+        sky_fill = (cells[RULE].yzw * sky_here * sky_dir + bounce_share * bounce_here * bounce_col * (0.5 + ground_dir)) * sky_share * level;
     }
     sky_fill = max(sky_fill, 0.0) * ao;
     if (bad(sky_fill)) sky_fill = 0.0;

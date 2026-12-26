@@ -178,6 +178,12 @@ Corridas hechas por mí sobre `BetterAura-lab6` (mismo guardado del puente; el a
 
 **lab12 medido (corrida del usuario, ~3,5 min de juego en dos ratos, 44 muestras, 5.649 draws medias):** p50 14,6 · media 13,7 · mín 9,3 (a 7.923 draws); `prep` 8,6 ms. `rtproxy` en las ventanas de juego: 24,6 s de grid fill en 235 s = **10,5 % de un núcleo** (`still` 16,8 s = 7,2 %, `moving` 6,6 s = 2,8 %); 403 grids, 166 still grids, `still_reused=86` (la otra mitad cayó a rebuild completo por el guard), franjas 1,39 M celdas, fantasmas 2,26 M. Sin hitches ≥150 ms jugando. Sin mejora perceptible de FPS (esperable: rtproxy es ~0,1 núcleo).
 
+**lab16 (en construcción) — forma en la cara/personajes (`ambient.rs`):**
+- Diagnóstico lab15 (captura de Jason de frente en calle al atardecer, `lab15-now3.png` / `lab15-jason-face.png`): cara gris-marrón uniforme, sin luz en frente/patillas ni sombra bajo nariz/barbilla; el relleno `sky_fill` era casi uniforme (SSAO 0.32/0.9 m demasiado grueso para rasgos de 2–5 cm, sin gradiente por normal).
+- **Gradiente hemisférico por normal**: en `raise`, normal a mundo con los ejes de cámara; `upness = saturate(0.5 + 0.5*n_world.z)`; `sky_dir = lerp(0.60, 1.25, upness)`, `ground_dir = lerp(1.0, 0, upness)`; con voxels `sky_fill = (held*sky_here*sky_dir + bounce_share*bounce_here*bounce_col*(0.5+ground_dir)) * sky_share * level`; sin voxels `held*sky_share*level*lerp(0.85, 1.15, upness)`.
+- **SSAO de 3 anillos**: 8 taps a 0.12 m (peso 3, para nariz/cuencas/contactos), 8 a 0.36 m (peso 1.5) y 8 a `ssao_reach` (peso 1).
+- Tests unitarios 29 OK (shader compila). Aún sin medir en juego.
+
 **lab15 (en construcción) — Oclusión ambiental visible y rebote cálido (`ambient.rs`, `rtproxy.rs`):**
 - Diagnóstico lab14 (captura en senda peatonal bajo sombra grande): el relleno de cielo uniforme dominaba (`sky_fill` no pasaba por AO), los rayos de visibilidad arrancaban a ~0.6–1 m (no veían cordón/pies) y el grid incluía móviles (Jason se auto-ocl uía) → sombra plana sin AO perceptible.
 - **SSAO por profundidad en `raise`** (resolución de píxel, 2 anillos de 8 taps: 0.32 m y `ssao_reach`=0.9 m; `ssao_gain`=1.8) usando `seen()` y la normal de profundidad; multiplica **todo** el ambiente (estimación, calle, relleno de cielo y piso). Constantes `ssao_gain`/`ssao_reach` (reemplazan `vis_pad0/1`; WORDS sigue 54). Knobs `LARP_AMBIENT_SSAO=1.8`, `LARP_AMBIENT_SSAO_REACH=0.9`.
