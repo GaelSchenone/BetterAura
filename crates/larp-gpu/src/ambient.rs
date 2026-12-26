@@ -1179,6 +1179,7 @@ groupshared float4 lane_far[LANES];
 groupshared uint bins[BINS];
 groupshared uint bins_far[BINS];
 groupshared float4 lane_sky[LANES];
+groupshared float4 lane_sky_rgb[LANES];
 groupshared float4 lane_own[LANES];
 groupshared float3 lane_held[LANES];
 uint bin_of(float l) { return uint(clamp((log2(max(l, 1e-9)) + 11.0) * 4.0, 0.0, BINS - 1.0)); }
@@ -1190,7 +1191,7 @@ void mean(uint thread : SV_GroupIndex) {
     bool steady = (mode & 4u) != 0;
     if (thread < BINS) { bins[thread] = 0; bins_far[thread] = 0; }
     GroupMemoryBarrierWithGroupSync();
-    float4 mine = 0, mine_far = 0, mine_sky = 0, mine_own = 0;
+    float4 mine = 0, mine_far = 0, mine_sky = 0, mine_sky_rgb = 0, mine_own = 0;
     for (uint i = thread; i < CELLS; i += LANES) {
         float4 c = cells[i];
         float weight = steady ? c.a : 1.0;
@@ -1202,7 +1203,11 @@ void mean(uint thread : SV_GroupIndex) {
         // What `raise` noted in its middle: our own light (rgb), and one and the title's.
         float4 share = cells[SHARES + i * 25 + 12];
         if (back > 0.0 && share.w >= 1.0) mine_own += float4(share.w - 1.0, dot(share.rgb, LUMA), distant_cell ? dot(share.rgb, LUMA) : 0.0, 1.0);
-        if (away >= 999.0) mine_sky += float4(dot(c.rgb, LUMA), any(c.rgb > 0.0), 0.0, 1.0);
+        if (away >= 999.0) {
+            mine_sky += float4(dot(c.rgb, LUMA), any(c.rgb > 0.0), 0.0, 1.0);
+            // BetterAura: the sky's colour too, kept in `cells[RULE].yzw` for shade and rooms.
+            mine_sky_rgb += float4(c.rgb, 1.0);
+        }
         if (distant_cell) {
             mine_far += float4(c.rgb, 1.0);
             InterlockedAdd(bins_far[bin], 1);
@@ -1211,6 +1216,7 @@ void mean(uint thread : SV_GroupIndex) {
     lane[thread] = mine;
     lane_far[thread] = mine_far;
     lane_sky[thread] = mine_sky;
+    lane_sky_rgb[thread] = mine_sky_rgb;
     lane_own[thread] = mine_own;
     GroupMemoryBarrierWithGroupSync();
     // AURA: the far cells again, none brighter than what `top` of them are under, or than eight times
@@ -1231,12 +1237,13 @@ void mean(uint thread : SV_GroupIndex) {
     lane_held[thread] = mine_held;
     GroupMemoryBarrierWithGroupSync();
     if (thread != 0) return;
-    float4 sum = 0, distant = 0, sky = 0, own = 0;
+    float4 sum = 0, distant = 0, sky = 0, sky_rgb_sum = 0, own = 0;
     float3 trimmed = 0;
     for (uint k = 0; k < LANES; k++) {
         sum += lane[k];
         distant += lane_far[k];
         sky += lane_sky[k];
+        sky_rgb_sum += lane_sky_rgb[k];
         own += lane_own[k];
         trimmed += lane_held[k];
     }
@@ -1302,6 +1309,8 @@ void mean(uint thread : SV_GroupIndex) {
     float is = known ? dot(street.rgb, LUMA) : 0.0;
     float raw = dot(distant.rgb, LUMA) / max(distant.w, 1.0);
     float sky_luma = sky.x / max(sky.w, 1.0), sky_part = sky.w / CELLS;
+    float3 sky_rgb = sky_rgb_sum.rgb / max(sky_rgb_sum.w, 1.0);
+    if (bad(sky_rgb)) sky_rgb = 0.0;
     // Our own light in the far cells, as far as it can be the street's that `raise` put there.
     float ours = min(own.z / max(distant.w, 1.0), is * sky_share);
     float4 watch = bad(cells[WATCH].xyz) || bad(cells[WATCH].www) ? 0.0 : cells[WATCH];
@@ -1367,7 +1376,20 @@ void mean(uint thread : SV_GroupIndex) {
     cells[STREET] = float4(raw, goes_to, known || enough ? dot(street.rgb, LUMA) : 0.0, distant.w / CELLS);
     cells[SKY] = float4(sky_luma, sky_part, sky.y / max(sky.w, 1.0), ours);
     cells[WATCH] = watch;
-    cells[RULE] = float4(rule, 0.0, 0.0, 0.0);
+    // BetterAura: remember the sky's colour when it is in view; a sky not seen fades slowly. The
+    // shade and rooms get it as a fill in `raise`, so a shadow with nothing lit in sight is lit by
+    // the sky instead of the tiny floor alone.
+    float3 held_sky = cells[RULE].yzw;
+    if (bad(held_sky)) held_sky = 0.0;
+    if (sky.w > 0.0 && dot(sky_rgb, LUMA) > 1e-6) {
+        float take = saturate(seconds * 3.0) * saturate(sky.w / (0.05 * CELLS));
+        held_sky = lerp(held_sky, sky_rgb, take);
+    } else {
+        held_sky *= exp(-seconds / 45.0);
+    }
+    held_sky = max(held_sky, 0.0);
+    if (bad(held_sky)) held_sky = 0.0;
+    cells[RULE] = float4(rule, held_sky);
     uint in_all = 0, so_far = 0, middle = 0;
     for (uint q = 0; q < BINS; q++) in_all += bins[q];
     for (; middle < BINS - 1; middle++) { so_far += bins[middle]; if (so_far * 2 >= in_all) break; }
@@ -1545,6 +1567,9 @@ void reflect_light(uint3 at : SV_DispatchThreadID) {
     float3 found = all + 2.0 * float3(dot(sr.xyz, ray), dot(sg.xyz, ray), dot(sb.xyz, ray)) / sum;
     found = clamp(found, 0.1 * all, 3.0 * all);
     found = lerp(found, cells[CELLS].rgb, hold_by) * level;
+    // BetterAura: the sky's light remembered in `mean` (`cells[RULE].yzw`), at the reflections'
+    // share, so glass and paint in shade reflect the sky instead of black.
+    found = max(found, cells[RULE].yzw * sky_share * level);
     found = bad(found) ? 0.0 : max(found, 0.0);
     float3 was = reflected[at.xy];
     was = bad(was) ? 0.0 : max(was, 0.0);
@@ -1594,6 +1619,8 @@ void bound_light(uint3 at : SV_DispatchThreadID) {
     // AURA: in a street no less than a little of the light far away (`strength`, in this pass):
     // dark paint is seen by what it reflects, and between lamps a car was a black shape.
     found = max(found, cells[OUTDOORS].rgb * strength);
+    // BetterAura: the sky's light remembered in `mean`, as in `reflect_light`.
+    found = max(found, cells[RULE].yzw * sky_share * level);
     found = bad(found) ? 0.0 : max(found, 0.0);
     float3 was = reflected[at.xy];
     was = bad(was) ? 0.0 : max(was, 0.0);
@@ -1724,7 +1751,11 @@ void raise(uint3 at : SV_DispatchThreadID) {
     // What is off screen still lights: the sky in a street's shade, a little in a dark room.
     float3 street = cells[OUTDOORS].rgb * sky_share;
     if (by_room > 0.0) street *= min(1.0, max(by_room * dot(cells[CELLS].rgb, LUMA), ROOM_LEAST) / max(dot(street, LUMA), 1e-9));
-    found = max(found, max(street, least_here) * open);
+    // BetterAura: the sky's own light, remembered in `mean` (`cells[RULE].yzw`), scaled by how open
+    // the place is (`sky_share`), so a shade with nothing lit in view still has light.
+    float3 sky_fill = cells[RULE].yzw * sky_share * level;
+    if (bad(sky_fill)) sky_fill = 0.0;
+    found = max(found, max(max(street, sky_fill), least_here) * open);
     found = bad(found) ? 0.0 : max(found, 0.0);
     float3 was = unpack(light[p]);
     was = bad(was) ? 0.0 : max(was, 0.0);
@@ -2328,6 +2359,9 @@ pub(crate) fn without_depth(list: &HostList, views: &Views) -> bool {
     for (to, v) in words.iter_mut().zip([miss_share(share, outdoors), sky_reflected(sky, outdoors), far_light]) {
         *to = v.to_bits();
     }
+    // BetterAura: the share of the remembered sky the fill uses, as in `after`.
+    let (sky_share, _, _, _, _) = by_place(outdoors, floor(), crate::ambient::sky(), 1.0, larp_shader::soft_rt(), look());
+    words[SKY_SHARE] = sky_share.to_bits();
     words[HOLD_BY..STREET_AT].copy_from_slice(&estimator_words(estimator(), tune(), 0.0, 0));
     bound_pass(list, pass, bound, views, words);
     true
