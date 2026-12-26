@@ -647,6 +647,9 @@ struct Layers {
     last_eye: [f32; 3],
     /// Instances with cells in `still` that moved or went since.
     gone: u64,
+    /// Where those that had cells were drawn in `still`: turn, bottom level, home in the grid's
+    /// frame (BetterAura: their boxes are cleared and refilled when the still grid is made anew).
+    gone_old: Vec<([f32; 9], [u32; 2], [f32; 3])>,
 }
 
 impl Layers {
@@ -659,6 +662,7 @@ impl Layers {
             last: HashMap::new(),
             last_eye: [0.0; 3],
             gone: 0,
+            gone_old: Vec::new(),
         }
     }
 
@@ -716,6 +720,11 @@ impl Layers {
                     match s.kept {
                         Some((home, cells)) if !near(home, here, SAME_HOME) => {
                             self.gone += u64::from(cells);
+                            if cells {
+                                // Old homes of what left the still grid (BetterAura: cleared
+                                // from the shifted grid and refilled, not the whole grid).
+                                self.gone_old.push((s.turn, name_of(d), home));
+                            }
                             (true, None)
                         }
                         kept => (true, kept),
@@ -726,7 +735,14 @@ impl Layers {
         }
         C[C_LOOKED].fetch_add(stands.len() as u64, Relaxed);
         C[C_FOUND].fetch_add(stands.iter().filter(|s| s.0).count() as u64, Relaxed);
-        self.gone += self.last.values().flatten().filter(|s| !s.found && s.kept.is_some_and(|k| k.1)).count() as u64;
+        for (name, entries) in self.last.iter() {
+            for s in entries.iter().filter(|s| !s.found && s.kept.is_some_and(|k| k.1)) {
+                if let Some((home, _)) = s.kept {
+                    self.gone += 1;
+                    self.gone_old.push((s.turn, *name, home));
+                }
+            }
+        }
         let anew = match self.made {
             None => true,
             Some(when) => {
@@ -734,38 +750,52 @@ impl Layers {
                 offset.iter().zip(STILL_MOST).any(|(o, most)| !(o.abs() < most)) || (self.gone > 0 && age >= STILL_GONE_MS) || age >= STILL_OLD_MS
             }
         };
-        let mut reused_shift = None;
+        let mut reused: Option<([i32; 3], Vec<Clip>)> = None;
         if anew {
-            if self.gone == 0 && self.made.is_some() && still_reuse() {
+            if self.made.is_some() && still_reuse() {
                 let dims = [NX as i32, NY as i32, NZ as i32];
                 let d: [i32; 3] = std::array::from_fn(|k| (self.offset[k] / CELL).round() as i32);
                 if (0..3).all(|k| d[k].unsigned_abs() < dims[k] as u32) {
-                    // BetterAura: the still grid is kept, moved by whole cells to the new
-                    // anchor; only the strips it no longer covers are rasterised again.
-                    shifted(&self.still, d, &mut self.scratch);
-                    std::mem::swap(&mut self.still, &mut self.scratch);
                     let back: [f32; 3] = std::array::from_fn(|k| d[k] as f32 * CELL);
-                    for k in 0..3 {
-                        self.offset[k] -= back[k];
-                    }
-                    for s in stands.iter_mut() {
-                        if let Some((home, _)) = &mut s.1 {
-                            for k in 0..3 {
-                                home[k] -= back[k];
+                    // Where the instances that left the still grid were drawn in it: their boxes
+                    // in the shifted grid are cleared and refilled with what still stands there.
+                    let boxes: Vec<Clip> = self
+                        .gone_old
+                        .iter()
+                        .filter_map(|(turn, name, home)| {
+                            let h: [f32; 3] = std::array::from_fn(|k| home[k] - back[k]);
+                            ghost_box(origin, bottoms, *name, *turn, h)
+                        })
+                        .collect();
+                    let cells: i64 = boxes.iter().map(|c| (0..3).map(|k| (c.hi[k] - c.lo[k]) as i64).product::<i64>()).sum();
+                    if cells <= (NX * NY * NZ) as i64 / 2 {
+                        // BetterAura: the still grid is kept, moved by whole cells to the new
+                        // anchor; only the new strips and those little boxes are rasterised.
+                        shifted(&self.still, d, &mut self.scratch);
+                        std::mem::swap(&mut self.still, &mut self.scratch);
+                        for k in 0..3 {
+                            self.offset[k] -= back[k];
+                        }
+                        for s in stands.iter_mut() {
+                            if let Some((home, _)) = &mut s.1 {
+                                for k in 0..3 {
+                                    home[k] -= back[k];
+                                }
                             }
                         }
+                        reused = Some((d, boxes));
+                        C[C_STILL_REUSED].fetch_add(1, Relaxed);
                     }
-                    reused_shift = Some(d);
-                    C[C_STILL_REUSED].fetch_add(1, Relaxed);
                 }
             }
-            if reused_shift.is_none() {
+            if reused.is_none() {
                 self.still.fill(0);
                 self.offset = [0.0; 3];
                 stands.iter_mut().for_each(|s| s.1 = None);
             }
             self.made = Some(Instant::now());
             self.gone = 0;
+            self.gone_old.clear();
             C[C_STILLS].fetch_add(1, Relaxed);
         }
         let offset = self.offset;
@@ -773,16 +803,20 @@ impl Layers {
         let (add, moving) = (pick(true), pick(false));
         let of = |which: &[usize]| -> Vec<&[u32; 16]> { which.iter().map(|&i| &instances[i]).collect() };
         let began_still = Instant::now();
-        if let Some(d) = reused_shift {
+        if let Some((d, boxes)) = &reused {
             // Whatever never had cells is placed whole just below; only those kept in the old
-            // grid need the new strips.
+            // grid need the new strips and the cleared boxes.
             let kept: Vec<&[u32; 16]> =
                 (0..instances.len()).filter(|&i| stands[i].0 && stands[i].1.is_some()).map(|i| &instances[i]).collect();
-            fill_strips(&mut self.still, origin, offset, &kept, bottoms, d);
+            for &c in boxes {
+                clear_box(&mut self.still, c);
+                let _ = fill_at_clip(&mut self.still, origin, offset, &kept, bottoms, Some(c));
+            }
+            fill_strips(&mut self.still, origin, offset, &kept, bottoms, *d);
         }
         let added = fill_at(&mut self.still, origin, offset, &of(&add), bottoms);
         C[C_STILL_US].fetch_add(began_still.elapsed().as_micros() as u64, Relaxed);
-        if reused_shift.is_some() {
+        if reused.is_some() {
             // BetterAura: with the grid moved, which kept instances still meet it can change;
             // the same reach test `place` makes before its triangles keeps the count honest.
             for (i, (still, kept)) in stands.iter_mut().enumerate() {
@@ -842,6 +876,56 @@ fn fill(grid: &mut [u64], origin: [i32; 3], instances: &[[u32; 16]], bottoms: &H
 struct Clip {
     lo: [i32; 3],
     hi: [i32; 3],
+}
+
+/// The box of grid cells an instance at `home` with `turn` could have been drawn in: its bottom's
+/// bounding sphere, taken as a box in the grid at `origin` (BetterAura: where a shifted still grid
+/// may hold ghost cells of an instance that left it).
+fn ghost_box(origin: [i32; 3], bottoms: &HashMap<u64, Arc<Bottom>>, name: [u32; 2], turn: [f32; 9], home: [f32; 3]) -> Option<Clip> {
+    let blas = u64::from(name[0]) | u64::from(name[1]) << 32;
+    let b = bottoms.get(&blas)?;
+    let m: [f32; 12] = [turn[0], turn[1], turn[2], home[0], turn[3], turn[4], turn[5], home[1], turn[6], turn[7], turn[8], home[2]];
+    let c = [
+        m[0] * b.centre[0] + m[1] * b.centre[1] + m[2] * b.centre[2] + m[3],
+        m[4] * b.centre[0] + m[5] * b.centre[1] + m[6] * b.centre[2] + m[7],
+        m[8] * b.centre[0] + m[9] * b.centre[1] + m[10] * b.centre[2] + m[11],
+    ];
+    let scale = (0..3)
+        .map(|r| (m[r * 4] * m[r * 4] + m[r * 4 + 1] * m[r * 4 + 1] + m[r * 4 + 2] * m[r * 4 + 2]).sqrt())
+        .fold(0f32, f32::max);
+    let e = b.radius * scale + CELL;
+    let dims = [NX as i32, NY as i32, NZ as i32];
+    let mut lo = [0i32; 3];
+    let mut hi = [0i32; 3];
+    for k in 0..3 {
+        let a = ((c[k] - e) / CELL).floor() as i32 - origin[k];
+        let z = ((c[k] + e) / CELL).ceil() as i32 - origin[k] + 1;
+        lo[k] = a.max(0);
+        hi[k] = z.min(dims[k]);
+        if lo[k] >= hi[k] {
+            return None;
+        }
+    }
+    Some(Clip { lo, hi })
+}
+
+/// Clears the cells of `clip` in both layers of `grid`.
+fn clear_box(grid: &mut [u64], clip: Clip) {
+    const ROW: usize = NX / 64;
+    let x0 = clip.lo[0] as usize;
+    let x1 = clip.hi[0] as usize;
+    let mask: u128 = if x1 - x0 >= 128 { u128::MAX } else { ((1u128 << (x1 - x0)) - 1) << x0 };
+    for layer in 0..2 {
+        let g = &mut grid[layer * WORDS..(layer + 1) * WORDS];
+        for z in clip.lo[2] as usize..clip.hi[2] as usize {
+            for y in clip.lo[1] as usize..clip.hi[1] as usize {
+                let base = (z * NY + y) * ROW;
+                for i in 0..ROW {
+                    g[base + i] &= !((mask >> (64 * i)) as u64);
+                }
+            }
+        }
+    }
 }
 
 /// Moves the two layers of a grid by `d` cells: the cell at `g` goes to `g - d`; cells that leave
