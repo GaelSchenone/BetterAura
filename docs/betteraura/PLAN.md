@@ -139,10 +139,24 @@
 - Caché de etapa promovida: 2.351 aciertos / 34.396 fallos (6,4 %).
 - La caché transitoria off (lab5) no mostró mejora medible por tabla: `stage_tables` por tabla reconstruida fue 5,12 µs (lab4) vs 5,10 µs (lab5); la diferencia de ms totales siguió la baja de carga (−6,4 % de fills). El valor de lab5 es el desglose: los dos grandes bloques son **`table_stand` (164 ms)** y **`promoted_views` (148 ms)**.
 
-### Medición lab6: allocations en vistas promovidas y subfases restantes
-- `promoted_table_view_fallback` y `list_entry_non_staged` dejan de marcar `#[cold]`.
-- Se elimina la asignación en heap (`Box<View>`) por cada vista promovida que va al fallback / entrada no staged: `Option<View>` en pila y `Option<&View>` en las funciones; antes se hacía `clone()` de un `View` de ~128 bytes + `Box::new` por llamada (probablemente caliente en `promoted_views`, 148 ms/frame).
-- Instrumentación: `head_replay`, `table_entries`, `table_put` (dentro de `table_stand`), `promoted_table_srv`, `promoted_bundle`, `promoted_table_uav`; contadores `promoted_table_calls`, `promoted_fallback_calls`, `table_srv_slot_hits/misses`.
+### Medición lab6 (corridas propias, 25/12) y lab7
+Corridas hechas por mí sobre `BetterAura-lab6` (mismo guardado del puente; el arranque en tibio tarda ~6 min hasta el mundo):
+- **Con `profile_hooks=on`** (63 muestras de juego, ~3.024 draws/frame): p50 **20,2** fps; `bind` = `head_replay` 21,6 + `head_native` 71,5 + `head_cache` 8,8 + `bind_stages` 451,0 + `bind_tail` 2,3 ms/frame (24.817 binds). Etapas 35.810:
+  - `stage_tables` 182,8 = **`table_stand` 148,6** (`table_records` 20,9 · `table_entries` 3,1 · `table_put` 3,2 · loop/`list_entry` ~121,4) + 34,2 fuera de `stand`;
+  - `promoted_*` 169,3 en total: **`promoted_table_srv` 60,2 + `promoted_bundle` 47,6** + `promoted_table_uav` 6,5 + `promoted_views` 21,6 + `promoted_srv` 20,5 + `promoted_lookup` 9,9 + samplers 3,0;
+  - `root_srv` 33,3 · `promoted_cbv` 27,6 · `stage_userdata` 16,7 · `root_cbv` 5,7 · `stage_rootuavs` 4,3 · `stage_pre` 5,4.
+  - **`promoted_table_calls` 346.966/frame** (~0,39 µs/llamada) y **`promoted_fallback_calls` sólo 1.409 (0,4 %)** → la optimización de lab6 (sacar `Box<View>` en el fallback) tocó <0,5 % de las llamadas: **sin mejora medible**. `table_srv_slot_hits` 1.002 / `misses` 407.
+  - Reporte `tablefill` (22 frames): 20.936 fills; 14.758 listas transitorias + 351 persistentes (200.320 entradas; 48.138 por bytes); 8.818 listas carry con 35.422 entradas acarreadas y 301 en su lugar.
+- **Corrida limpia (`profile_hooks=off`)**: 43 muestras, p50 **19,8**, media 19,7, p95 22,2, 4.074 draws/frame, prep 7,6 ms, hitches 4, `rtproxy` 4,1 % de un núcleo. En el mismo sitio, con perfilado daba ~20,4–21,5 fps (el perfilado cuesta ~1–1,5 fps); cuando la escena subió a ~7.000 draws bajó a 13–14 fps.
+- **Prueba `LARP_CBV_SCRATCH_REUSE=1`** (35 muestras, 4.234 draws): `promoted_cbv` por etapa **0,771 → 0,653 µs (−15 %)**; `stage_userdata` igual; no hubo crash.
+
+**lab7 (en construcción):**
+- **Optimización real:** `LARP_CBV_SCRATCH_REUSE` pasa a **on por defecto** (`=0/off/false` lo apaga): revalida los CBV en scratch entre epochs indirectos si el rango está intacto y no hay escritura GPU pendiente; medido −15 % en `promoted_cbv`. Queda como A/B para confirmar que no hay constantes viejas visibles.
+- **Instrumentación para atacar los dos grandes:**
+  - `table_list_entry` (tiempo del `list_entry` dentro de `table_stand`) y contadores `stand_bytes` / `stand_list_entry`;
+  - `memo_hits` / `memo_misses` de `StagedMemo` (todos los llamadores);
+  - resultado de `probe_or_take` en vistas promovidas: `probe_quick` / `probe_fast` / `probe_slow` (más `promoted_fallback_calls`).
+- **Siguiente (lab8):** según esos números, optimizar el loop de `stand`/`list_entry` (~121 ms) o la resolución promovida de tablas (`promoted_table_srv` + `promoted_bundle`, 108 ms) atacando la rama que domine.
 
 ### Protocolo de prueba (laboratorios)
 1. Cada build nuevo va a su propia carpeta `BetterAura-labN\BetterAura`, copiando saves y `game-dir.txt` del laboratorio anterior, sin `cache-betteraura\pipelines` (el manifiesto liga el hash del exe; copiarlo dispara ~83k pipelines a compilar) y conservando `dstorage`/`shaders`.

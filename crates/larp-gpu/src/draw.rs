@@ -3816,6 +3816,9 @@ impl StagedMemo {
         } else {
             None
         };
+        if hookprof::on() {
+            hookprof::add_fast(if result.is_some() { Fast::MemoHits } else { Fast::MemoMisses }, 1);
+        }
         #[cfg(feature = "diagnostics")]
         if result.is_some() {
             STAGED_MEMO_HITS.fetch_add(1, Ordering::Relaxed);
@@ -10027,13 +10030,18 @@ impl State {
             && !crate::regions::in_execute_read(address as usize, size as usize)
     }
 
-    /// Opt-in (`LARP_CBV_SCRATCH_REUSE=1`) until route benchmarks and the
-    /// visual gate confirm cross-epoch CBV scratch revalidation.
+    /// BetterAura: revalidate deferred CBV scratch across indirect epochs unless
+    /// turned off with `LARP_CBV_SCRATCH_REUSE=0/off/false`. Lab6 measured the
+    /// per-stage promoted-CBV cost falling ~15% with it on; the revalidation
+    /// still checks the range is untouched and no GPU write is pending.
     fn cbv_scratch_reuse_enabled() -> bool {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         *ON.get_or_init(|| {
-            let on = std::env::var("LARP_CBV_SCRATCH_REUSE").is_ok_and(|v| v.trim() == "1");
-            tracing::info!(on, "perf: revalidate deferred CBV scratch across indirect epochs (LARP_CBV_SCRATCH_REUSE)");
+            let asked = std::env::var("LARP_CBV_SCRATCH_REUSE").ok();
+            let on = asked.as_deref().map(str::trim).map_or(true, |v| {
+                !matches!(v.to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+            });
+            tracing::info!(on, "perf: revalidate deferred CBV scratch across indirect epochs (LARP_CBV_SCRATCH_REUSE, default on)");
             on
         })
     }
@@ -11078,6 +11086,9 @@ impl State {
                 },
             ) {
                 stage::ProbeOrTake::Quick(q) => {
+                    if hookprof::on() {
+                        hookprof::add_fast(Fast::ProbeQuick, 1);
+                    }
                     let actual = q.shape;
                     let shift = q.shift;
                     self.staged_memo.insert(&r, q.index, q.texture, actual, shift);
@@ -11134,10 +11145,16 @@ impl State {
                     }
                 }
                 stage::ProbeOrTake::Fast(fast) => {
+                    if hookprof::on() {
+                        hookprof::add_fast(Fast::ProbeFast, 1);
+                    }
                     from_fast = true;
                     Some(fast)
                 }
                 stage::ProbeOrTake::Slow(got) => {
+                    if hookprof::on() {
+                        hookprof::add_fast(Fast::ProbeSlow, 1);
+                    }
                     let Some(take) = promoted_take(got, steady_out) else {
                         return None;
                     };
@@ -12095,6 +12112,9 @@ impl State {
                 };
                 let entry = match bytes_word_from_record(list, host, &mut self.fed_held, staged) {
                     Some(word) => {
+                        if hookprof::on() {
+                            hookprof::add_fast(Fast::StandBytes, 1);
+                        }
                         built.bytes.push(k);
                         // A rebuilt bytes entry may have a different 32-byte
                         // record (format/stride) at the same fed-heap span;
@@ -12105,7 +12125,19 @@ impl State {
                         }
                         Entry { word, owed: false, lasts: Lasts::List, own: Own::Place }
                     }
-                    None => self.list_entry(list, title, host, heap_key, staged_here, entry_kind(e), reads.has(k), kept, decoded)?,
+                    None => {
+                        let prof = hookprof::on();
+                        if prof {
+                            hookprof::add_fast(Fast::StandListEntry, 1);
+                        }
+                        let entry_at = prof.then(std::time::Instant::now);
+                        let resolved =
+                            self.list_entry(list, title, host, heap_key, staged_here, entry_kind(e), reads.has(k), kept, decoded)?;
+                        if let Some(t) = entry_at {
+                            hookprof::add_phase(Phase::TableListEntry, t.elapsed().as_nanos() as u64);
+                        }
+                        resolved
+                    }
                 };
                 changed |= built.write_entry(i, if from_before { layout } else { 0 }, record, &entry);
                 built.note_owed(k, entry.owed, entry.lasts, &mut lasts_mask);

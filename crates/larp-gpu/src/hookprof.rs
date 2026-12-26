@@ -102,6 +102,8 @@ pub(crate) enum Phase {
     /// The changed list words placed in the list's scratch (nested in
     /// `TableStand`).
     TablePut,
+    /// One `list_entry` call resolving a table entry (nested in `TableStand`).
+    TableListEntry,
     /// Promoted stage cache eligibility, lookup and pending setup.
     PromotedLookup,
     /// Promoted root SRVs of one stage.
@@ -144,6 +146,7 @@ pub(crate) const PHASE_NAMES: [&str; PHASE_COUNT] = [
     "table_records",
     "table_entries",
     "table_put",
+    "table_list_entry",
     "promoted_lookup",
     "promoted_srv",
     "promoted_table_srv",
@@ -193,8 +196,18 @@ pub(crate) enum Fast {
     /// Per-list table SRV slot cache hits and misses.
     TableSrvSlotHits,
     TableSrvSlotMisses,
+    /// Table entries built by the byte-place fast path vs. `list_entry`.
+    StandBytes,
+    StandListEntry,
+    /// `StagedMemo` lookups: hits and misses (all callers).
+    MemoHits,
+    MemoMisses,
+    /// Promoted table view staged lookup outcomes.
+    ProbeQuick,
+    ProbeFast,
+    ProbeSlow,
 }
-pub(crate) const FAST_COUNT: usize = Fast::TableSrvSlotMisses as usize + 1;
+pub(crate) const FAST_COUNT: usize = Fast::ProbeSlow as usize + 1;
 pub(crate) const FAST_NAMES: [&str; FAST_COUNT] = [
     "targets_same",
     "table_fills",
@@ -213,6 +226,13 @@ pub(crate) const FAST_NAMES: [&str; FAST_COUNT] = [
     "promoted_fallback_calls",
     "table_srv_slot_hits",
     "table_srv_slot_misses",
+    "stand_bytes",
+    "stand_list_entry",
+    "memo_hits",
+    "memo_misses",
+    "probe_quick",
+    "probe_fast",
+    "probe_slow",
 ];
 
 #[repr(align(64))]
